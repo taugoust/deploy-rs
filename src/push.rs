@@ -157,6 +157,13 @@ pub async fn build_profile_locally(
     data: &PushProfileData,
     derivation_name: &str,
 ) -> Result<String, PushProfileError> {
+    if data.verbose {
+        info!(
+            "Building profile `{}` for node `{}`",
+            data.deploy_data.profile_name, data.deploy_data.node_name
+        );
+    }
+
     let mut build_command = if data.supports_flakes {
         Command::new("nix")
     } else {
@@ -510,6 +517,12 @@ pub async fn build_profile_remotely(
         .build_host
         .clone()
         .unwrap_or_else(|| BuildHost::of_node(data));
+    if data.verbose {
+        info!(
+            "Building profile `{}` for node `{}` on `{}`",
+            data.deploy_data.profile_name, data.deploy_data.node_name, build_host.hostname
+        );
+    }
     let store_address = build_host.store();
 
     let ssh_opts_str = build_host.ssh_opts.join(" ");
