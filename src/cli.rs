@@ -536,37 +536,31 @@ impl DeploymentOutput {
             );
             lines.push(format_host_outcome(host, outcome.unwrap_or(&fallback)));
         }
-        let skipped_summary = if skipped_hosts.is_empty() {
-            "0 skipped".to_string()
-        } else {
-            format!(
+        let mut summary_parts = Vec::new();
+        if activated > 0 {
+            summary_parts.push(format!("{} activated", activated));
+        }
+        if dry_run > 0 {
+            summary_parts.push(format!("{} dry-run complete", dry_run));
+        }
+        if ready_for_boot > 0 {
+            summary_parts.push(format!("{} ready for next boot", ready_for_boot));
+        }
+        if !self.failed_hosts.is_empty() {
+            summary_parts.push(format!(
+                "{} failed ({})",
+                self.failed_hosts.len(),
+                self.failed_hosts.join(", ")
+            ));
+        }
+        if !skipped_hosts.is_empty() {
+            summary_parts.push(format!(
                 "{} skipped ({})",
                 skipped_hosts.len(),
                 skipped_hosts.join(", ")
-            )
-        };
-        let summary = if self.failed_hosts.is_empty() {
-            format!(
-                concat!(
-                    "Deployment finished: {} activated, {} dry-run complete, ",
-                    "{} ready for next boot, {}"
-                ),
-                activated, dry_run, ready_for_boot, skipped_summary
-            )
-        } else {
-            format!(
-                concat!(
-                    "Deployment finished: {} activated, {} dry-run complete, ",
-                    "{} ready for next boot, {} failed ({}), {}"
-                ),
-                activated,
-                dry_run,
-                ready_for_boot,
-                self.failed_hosts.len(),
-                self.failed_hosts.join(", "),
-                skipped_summary
-            )
-        };
+            ));
+        }
+        let summary = format!("Deployment finished: {}", summary_parts.join(", "));
         lines.push(summary);
         lines
     }
@@ -591,6 +585,14 @@ impl DeploymentOutput {
 impl Drop for DeploymentOutput {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+fn host_count_label(count: usize) -> &'static str {
+    if count == 1 {
+        "host"
+    } else {
+        "hosts"
     }
 }
 
@@ -999,9 +1001,10 @@ async fn run_deploy(
     let mut output = DeploymentOutput::new(host_names(&parts), defer_success);
     if !verbose {
         output_summary(format!(
-            "Deploying {} to {} hosts",
+            "Deploying {} to {} {}",
             profile_summary(&parts),
-            output.hosts.len()
+            output.hosts.len(),
+            host_count_label(output.hosts.len())
         ));
     }
 
@@ -1341,18 +1344,19 @@ async fn run_deploy(
             }
             if rollback_succeeded && cmd_overrides.auto_rollback.unwrap_or(true) {
                 info!("Revoking previous deploys");
-                let mut rollback_complete: HashMap<String, bool> = succeeded
-                    .iter()
-                    .map(|(data, _, _)| (data.node_name.clone(), true))
-                    .collect();
+                let mut rollback_complete = HashMap::new();
+                let mut retained_hosts = std::collections::HashSet::new();
                 let mut rollback_error = None;
                 for (index, (previous_data, previous_defs, previous_closure)) in
                     succeeded.iter().enumerate()
                 {
                     if !previous_data.merged_settings.auto_rollback.unwrap_or(true) {
-                        rollback_complete.insert(previous_data.node_name.clone(), false);
+                        retained_hosts.insert(previous_data.node_name.clone());
                         continue;
                     }
+                    rollback_complete
+                        .entry(previous_data.node_name.clone())
+                        .or_insert(true);
                     if let Err(error) = deploy::deploy::revoke(
                         previous_data,
                         previous_defs,
@@ -1369,7 +1373,11 @@ async fn run_deploy(
                         rollback_complete.insert(previous_data.node_name.clone(), false);
                         output.failed(&previous_data.node_name, error.to_string());
                         for (pending_data, _, _) in succeeded.iter().skip(index + 1) {
-                            rollback_complete.insert(pending_data.node_name.clone(), false);
+                            if pending_data.merged_settings.auto_rollback.unwrap_or(true) {
+                                rollback_complete.insert(pending_data.node_name.clone(), false);
+                            } else {
+                                retained_hosts.insert(pending_data.node_name.clone());
+                            }
                         }
                         rollback_error = Some(error);
                         break;
@@ -1380,7 +1388,9 @@ async fn run_deploy(
                     if matches!(output.outcomes.get(&host), Some(HostOutcome::Failed(_))) {
                         continue;
                     }
-                    if rollback_succeeded {
+                    if retained_hosts.contains(&host) {
+                        output.failed(&host, "rollback left some profiles active".into());
+                    } else if rollback_succeeded {
                         output.skipped(&host, "rolled back after another host failed".into());
                     } else {
                         output.failed(&host, "rollback did not restore all profiles".into());
@@ -1568,6 +1578,12 @@ mod output_tests {
     }
 
     #[test]
+    fn deploy_start_uses_singular_host_label() {
+        assert_eq!(super::host_count_label(1), "host");
+        assert_eq!(super::host_count_label(2), "hosts");
+    }
+
+    #[test]
     fn concurrent_tty_progress_is_limited_to_detailed_output() {
         assert!(!super::should_use_progress(false, false, 2, true));
         assert!(super::should_use_progress(true, false, 2, true));
@@ -1600,6 +1616,17 @@ mod output_tests {
     }
 
     #[test]
+    fn normal_summary_omits_zero_outcome_categories() {
+        let mut output = DeploymentOutput::new(vec!["alpha".into(), "beta".into()], false);
+        output.completed("alpha", false, false);
+        output.completed("beta", false, false);
+        let summary = output.render_lines().last().unwrap().clone();
+        assert!(summary.contains("2 activated"));
+        assert!(!summary.contains("0 dry-run complete"));
+        assert!(!summary.contains("0 ready for next boot"));
+    }
+
+    #[test]
     fn dry_run_and_boot_report_non_activation_outcomes() {
         let mut output = DeploymentOutput::new(vec!["dry".into(), "boot".into()], false);
         output.completed("dry", true, false);
@@ -1610,6 +1637,16 @@ mod output_tests {
         let summary = lines.last().unwrap();
         assert!(summary.contains("1 dry-run complete"));
         assert!(summary.contains("1 ready for next boot"));
+    }
+
+    #[test]
+    fn rollback_disabled_leaves_completed_host_activated() {
+        let mut output = DeploymentOutput::new(vec!["retained".into()], true);
+        output.completed("retained", false, false);
+        let lines = output.render_lines();
+        assert!(lines[0].contains("activated"));
+        assert!(lines.last().unwrap().contains("1 activated"));
+        assert!(!lines.last().unwrap().contains("failed"));
     }
 
     #[test]
@@ -1635,6 +1672,5 @@ mod output_tests {
         assert!(summary.contains("silent"));
         assert!(summary.contains("1 activated"));
         assert!(summary.contains("1 failed"));
-        assert!(summary.contains("0 skipped"));
     }
 }

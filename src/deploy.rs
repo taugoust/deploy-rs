@@ -664,6 +664,8 @@ fn remote_line_is_important(line: &[u8]) -> bool {
     let uppercase = line.to_ascii_uppercase();
     trimmed.starts_with("warning:")
         || trimmed.starts_with("error:")
+        || uppercase.contains("WARNING:")
+        || uppercase.contains("ERROR:")
         || ["[WARN]", "[ERROR]", "⚠", "❌", " WARN", " ERROR"]
             .iter()
             .any(|marker| uppercase.contains(marker))
@@ -1284,6 +1286,9 @@ mod tests {
     fn standard_remote_warning_and_error_prefixes_are_important() {
         assert!(remote_line_is_important(b"  Warning: watch out\\n"));
         assert!(remote_line_is_important(b"error: activation failed\\n"));
+        let mut colored_warning = [27, b'[', b'3', b'3', b'm'].to_vec();
+        colored_warning.extend_from_slice(b"Warning: colored warning");
+        assert!(remote_line_is_important(&colored_warning));
         assert!(!remote_line_is_important(b"ordinary output\\n"));
     }
 
