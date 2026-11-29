@@ -48,6 +48,9 @@ pub struct Opts {
     #[arg(last = true)]
     extra_build_args: Vec<String>,
 
+    /// Print detailed deployment output
+    #[arg(short, long)]
+    verbose: bool,
     /// Print debug logs to output
     #[arg(short, long)]
     debug_logs: bool,
@@ -380,6 +383,237 @@ struct PromptPart<'a> {
     ssh_opts: &'a [String],
 }
 
+fn output_summary(message: impl std::fmt::Display) {
+    eprintln!("🚀 ℹ️ [deploy] [INFO] {}", message);
+}
+
+fn host_names(
+    parts: &[(
+        &deploy::DeployFlake<'_>,
+        deploy::DeployData,
+        deploy::DeployDefs,
+    )],
+) -> Vec<String> {
+    let mut hosts: Vec<String> = parts
+        .iter()
+        .map(|(_, data, _)| data.node_name.clone())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+fn concise_reason(reason: &str) -> &str {
+    reason.lines().next().unwrap_or(reason).trim()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostOutcome {
+    Activated,
+    DryRunComplete,
+    ReadyForNextBoot,
+    Failed(String),
+    Skipped(String),
+}
+
+fn format_host_outcome(host: &str, outcome: &HostOutcome) -> String {
+    match outcome {
+        HostOutcome::Activated => format!("{} activated", host),
+        HostOutcome::DryRunComplete => format!("{} dry-run complete", host),
+        HostOutcome::ReadyForNextBoot => format!("{} ready for next boot", host),
+        HostOutcome::Failed(reason) => {
+            format!("{} failed: {}", host, concise_reason(reason))
+        }
+        HostOutcome::Skipped(reason) => {
+            format!("{} skipped: {}", host, concise_reason(reason))
+        }
+    }
+}
+
+struct DeploymentOutput {
+    hosts: Vec<String>,
+    outcomes: HashMap<String, HostOutcome>,
+    failed_hosts: Vec<String>,
+    reported_hosts: std::collections::HashSet<String>,
+    abort_reason: Option<String>,
+    defer_success: bool,
+    finalized: bool,
+}
+
+impl DeploymentOutput {
+    fn new(hosts: Vec<String>, defer_success: bool) -> Self {
+        Self {
+            hosts,
+            outcomes: HashMap::new(),
+            failed_hosts: Vec::new(),
+            reported_hosts: std::collections::HashSet::new(),
+            abort_reason: None,
+            defer_success,
+            finalized: false,
+        }
+    }
+
+    fn completed(&mut self, host: &str, dry_activate: bool, boot: bool) {
+        let outcome = if dry_activate {
+            HostOutcome::DryRunComplete
+        } else if boot {
+            HostOutcome::ReadyForNextBoot
+        } else {
+            HostOutcome::Activated
+        };
+        self.outcomes.entry(host.to_string()).or_insert(outcome);
+        self.report_host(host);
+    }
+
+    fn failed(&mut self, host: &str, reason: String) {
+        if !self.failed_hosts.iter().any(|failed| failed == host) {
+            self.failed_hosts.push(host.to_string());
+        }
+        self.outcomes
+            .insert(host.to_string(), HostOutcome::Failed(reason));
+        self.abort_reason = Some(format!("deployment stopped after {} failed", host));
+        self.report_host(host);
+    }
+
+    fn skipped(&mut self, host: &str, reason: String) {
+        self.outcomes
+            .insert(host.to_string(), HostOutcome::Skipped(reason));
+        self.report_host(host);
+    }
+
+    fn skipped_failure(&mut self, host: &str, reason: String) {
+        if !self.failed_hosts.iter().any(|failed| failed == host) {
+            self.failed_hosts.push(host.to_string());
+        }
+        self.outcomes
+            .insert(host.to_string(), HostOutcome::Skipped(reason));
+        self.report_host(host);
+    }
+
+    fn report_host(&mut self, host: &str) {
+        if self.reported_hosts.contains(host) {
+            return;
+        }
+        let Some(outcome) = self.outcomes.get(host) else {
+            return;
+        };
+        let is_success = matches!(
+            outcome,
+            HostOutcome::Activated | HostOutcome::DryRunComplete | HostOutcome::ReadyForNextBoot
+        );
+        if self.defer_success && is_success {
+            return;
+        }
+        self.reported_hosts.insert(host.to_string());
+        output_summary(format_host_outcome(host, outcome));
+    }
+
+    fn render_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.hosts.len() + 1);
+        let mut activated = 0;
+        let mut dry_run = 0;
+        let mut ready_for_boot = 0;
+        let mut skipped_hosts = Vec::new();
+        for host in &self.hosts {
+            let outcome = self.outcomes.get(host);
+            match outcome {
+                Some(HostOutcome::Activated) => activated += 1,
+                Some(HostOutcome::DryRunComplete) => dry_run += 1,
+                Some(HostOutcome::ReadyForNextBoot) => ready_for_boot += 1,
+                Some(HostOutcome::Failed(_)) => {}
+                Some(HostOutcome::Skipped(_)) => {
+                    if !self.failed_hosts.iter().any(|failed| failed == host) {
+                        skipped_hosts.push(host.clone());
+                    }
+                }
+                None => skipped_hosts.push(host.clone()),
+            }
+            let fallback = HostOutcome::Skipped(
+                self.abort_reason
+                    .as_deref()
+                    .unwrap_or("deployment stopped before this host completed")
+                    .to_string(),
+            );
+            lines.push(format_host_outcome(host, outcome.unwrap_or(&fallback)));
+        }
+        let mut summary_parts = Vec::new();
+        if activated > 0 {
+            summary_parts.push(format!("{} activated", activated));
+        }
+        if dry_run > 0 {
+            summary_parts.push(format!("{} dry-run complete", dry_run));
+        }
+        if ready_for_boot > 0 {
+            summary_parts.push(format!("{} ready for next boot", ready_for_boot));
+        }
+        if !self.failed_hosts.is_empty() {
+            summary_parts.push(format!(
+                "{} failed ({})",
+                self.failed_hosts.len(),
+                self.failed_hosts.join(", ")
+            ));
+        }
+        if !skipped_hosts.is_empty() {
+            summary_parts.push(format!(
+                "{} skipped ({})",
+                skipped_hosts.len(),
+                skipped_hosts.join(", ")
+            ));
+        }
+        let summary = format!("Deployment finished: {}", summary_parts.join(", "));
+        lines.push(summary);
+        lines
+    }
+
+    fn finish(&mut self) {
+        if self.finalized {
+            return;
+        }
+        let lines = self.render_lines();
+        for (host, line) in self.hosts.iter().zip(lines.iter()) {
+            if self.reported_hosts.insert(host.clone()) {
+                output_summary(line);
+            }
+        }
+        if let Some(summary) = lines.last() {
+            output_summary(summary);
+        }
+        self.finalized = true;
+    }
+}
+
+impl Drop for DeploymentOutput {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn host_count_label(count: usize) -> &'static str {
+    if count == 1 {
+        "host"
+    } else {
+        "hosts"
+    }
+}
+
+fn profile_summary(
+    parts: &[(
+        &deploy::DeployFlake<'_>,
+        deploy::DeployData,
+        deploy::DeployDefs,
+    )],
+) -> String {
+    let profiles: std::collections::HashSet<&str> = parts
+        .iter()
+        .map(|(_, data, _)| data.profile_name.as_str())
+        .collect();
+    if profiles.len() == 1 {
+        parts[0].1.profile_name.clone()
+    } else {
+        "deployment".to_string()
+    }
+}
+
 fn print_deployment(
     parts: &[(
         &deploy::DeployFlake<'_>,
@@ -415,7 +649,10 @@ fn print_deployment(
 
     let toml = toml::to_string(&part_map)?;
 
-    info!("The following profiles are going to be deployed:\n{}", toml);
+    output_summary(format!(
+        "The following profiles are going to be deployed:\n{}",
+        toml
+    ));
 
     Ok(())
 }
@@ -440,7 +677,7 @@ fn prompt_deployment(
 ) -> Result<(), PromptDeploymentError> {
     print_deployment(parts)?;
 
-    info!("Are you sure you want to deploy these profiles?");
+    output_summary("Are you sure you want to deploy these profiles?");
     print!("> ");
 
     stdout()
@@ -454,9 +691,10 @@ fn prompt_deployment(
 
     if !yn::yes(&s) {
         if yn::is_somewhat_yes(&s) {
-            info!(
-                "Sounds like you might want to continue, to be more clear please just say \"yes\". Do you want to deploy these profiles?"
-            );
+            output_summary(concat!(
+                "Sounds like you might want to continue, to be more clear please just ",
+                "say \"yes\". Do you want to deploy these profiles?"
+            ));
             print!("> ");
 
             stdout()
@@ -473,9 +711,10 @@ fn prompt_deployment(
             }
         } else {
             if !yn::no(&s) {
-                info!(
-                    "That was unclear, but sounded like a no to me. Please say \"yes\" or \"no\" to be more clear."
-                );
+                output_summary(concat!(
+                    "That was unclear, but sounded like a no to me. Please say ",
+                    "yes or no to be more clear."
+                ));
             }
 
             return Err(PromptDeploymentError::Cancelled);
@@ -545,6 +784,15 @@ type RemoteBuildResults = Vec<Vec<Result<BuiltProfile, RunDeployError>>>;
 // Per-profile build+push results from the async local-build pipeline.
 type LocalBuildResults = Vec<Result<BuiltProfile, RunDeployError>>;
 
+fn should_use_progress(
+    verbose: bool,
+    no_progress: bool,
+    remote_build_hosts: usize,
+    stderr_is_terminal: bool,
+) -> bool {
+    verbose && !no_progress && remote_build_hosts > 1 && stderr_is_terminal
+}
+
 fn separator(_state: &ProgressState, w: &mut dyn std::fmt::Write) {
     let _ = write!(w, "│");
 }
@@ -569,6 +817,7 @@ async fn run_deploy(
     keep_going: bool,
     no_progress: bool,
     demarcate_output: bool,
+    verbose: bool,
     copy_timeout: Option<u64>,
     mp: MultiProgress,
 ) -> Result<(), RunDeployError> {
@@ -738,14 +987,25 @@ async fn run_deploy(
     }
 
     if parts.is_empty() {
-        info!("No profiles matched selection.");
+        output_summary("No profiles matched selection.");
         return Ok(());
     }
 
     if interactive {
         prompt_deployment(&parts[..])?;
-    } else {
+    } else if verbose || debug_logs {
         print_deployment(&parts[..])?;
+    }
+    let defer_success =
+        !keep_going && rollback_succeeded && cmd_overrides.auto_rollback.unwrap_or(true);
+    let mut output = DeploymentOutput::new(host_names(&parts), defer_success);
+    if !verbose {
+        output_summary(format!(
+            "Deploying {} to {} {}",
+            profile_summary(&parts),
+            output.hosts.len(),
+            host_count_label(output.hosts.len())
+        ));
     }
 
     let mut push_data: Vec<deploy::push::PushProfileData> = parts
@@ -760,6 +1020,7 @@ async fn run_deploy(
                 keep_result,
                 result_path: result_path.map(str::to_string),
                 extra_build_args: extra_build_args.to_vec(),
+                verbose: verbose || debug_logs,
                 build_host: None,
                 copy_timeout: copy_timeout.map(std::time::Duration::from_secs),
             },
@@ -770,6 +1031,10 @@ async fn run_deploy(
     let mut unreachable: Vec<String> = Vec::new();
     if cmd_overrides.build_per_system {
         unreachable = deploy::build_plan::assign_build_hosts(&mut push_data).await?;
+        for node in &unreachable {
+            let error = RunDeployError::Unreachable(node.clone());
+            output.skipped_failure(node, error.to_string());
+        }
         if !unreachable.is_empty() && !keep_going {
             return Err(RunDeployError::Unreachable(unreachable[0].clone()));
         }
@@ -800,13 +1065,14 @@ async fn run_deploy(
                 accum
             });
 
-    // Show a progress bar only when building on more than one remote host at once
-    // (concurrent output), writing to a real terminal, and not disabled via
-    // --no-progress. Otherwise — a local build, a single remote host, output piped
-    // to a file/CI/nix-output-monitor, or the flag — nix writes its native output
-    // (native `-L`, errors, progress, or forwarded `internal-json`) directly.
-    let use_progress =
-        !no_progress && remote_build_map.len() > 1 && std::io::stderr().is_terminal();
+    // Show multi-host progress only in detailed mode on a terminal. Quiet mode
+    // leaves Nix copy output native so its transfer progress remains visible.
+    let use_progress = should_use_progress(
+        verbose,
+        no_progress,
+        remote_build_map.len(),
+        std::io::stderr().is_terminal(),
+    );
 
     // show progress information
     let remote_mp = mp.clone();
@@ -868,11 +1134,6 @@ async fn run_deploy(
                             pb.set_message("...");
                             profile.deploy_data.progressbar = Some(pb.clone());
                         }
-
-                        info!(
-                            "starting build of profile {} on node {}",
-                            profilename, nodename
-                        );
 
                         match deploy::push::build_profile(&profile).await {
                             // Copies to other nodes run while the next profile builds.
@@ -938,10 +1199,6 @@ async fn run_deploy(
                     data.deploy_data.progressbar = Some(pb.clone());
                     Some(pb)
                 } else {
-                    info!(
-                        "Building profile `{}` for node `{}`",
-                        profile_name, node_name
-                    );
                     None
                 };
 
@@ -1007,17 +1264,25 @@ async fn run_deploy(
     // Failed nodes, in the order they failed
     let mut failed_nodes: Vec<String> = Vec::new();
     for node in unreachable {
-        error!("{}", RunDeployError::Unreachable(node.clone()));
-        failed_nodes.push(node);
+        let error = RunDeployError::Unreachable(node.clone());
+        error!("{}", error);
+        if !failed_nodes.iter().any(|failed| failed == &node) {
+            failed_nodes.push(node);
+        }
     }
     let mut record_failure = |e: RunDeployError| -> Result<(), RunDeployError> {
         match e.node_name() {
-            Some(node) if keep_going => {
+            Some(node) => {
                 error!("{}", e);
-                if !failed_nodes.iter().any(|n| n == node) {
-                    failed_nodes.push(node.to_string());
+                output.failed(node, e.to_string());
+                if keep_going {
+                    if !failed_nodes.iter().any(|failed| failed == node) {
+                        failed_nodes.push(node.to_string());
+                    }
+                    Ok(())
+                } else {
+                    Err(e)
                 }
-                Ok(())
             }
             _ => Err(e),
         }
@@ -1044,7 +1309,7 @@ async fn run_deploy(
     // Rollbacks adhere to the global seeting to auto_rollback and secondary
     // the profile's configuration
     let mut succeeded: Vec<(&deploy::DeployData, &deploy::DeployDefs, &str)> = vec![];
-    for (_, deploy_data, deploy_defs) in &parts {
+    for (index, (_, deploy_data, deploy_defs)) in parts.iter().enumerate() {
         // A node whose build failed, or whose earlier profile failed to
         // activate, is skipped entirely
         if failed_nodes.contains(&deploy_data.node_name) {
@@ -1064,10 +1329,12 @@ async fn run_deploy(
             boot,
             test,
             demarcate_output,
+            verbose,
         )
         .await
         {
             error!("{}", e);
+            output.failed(&deploy_data.node_name, e.to_string());
             if keep_going {
                 failed_nodes.push(deploy_data.node_name.clone());
                 continue;
@@ -1077,26 +1344,60 @@ async fn run_deploy(
             }
             if rollback_succeeded && cmd_overrides.auto_rollback.unwrap_or(true) {
                 info!("Revoking previous deploys");
-                // revoking all previous deploys
-                // (adheres to profile configuration if not set explicitely by
-                //  the command line)
-                for (deploy_data, deploy_defs, prev_closure) in &succeeded {
-                    if deploy_data.merged_settings.auto_rollback.unwrap_or(true) {
-                        deploy::deploy::revoke(
-                            deploy_data,
-                            deploy_defs,
-                            prev_closure,
-                            demarcate_output,
-                        )
-                        .await
-                        .map_err(|e| {
-                            RunDeployError::RevokeProfile(
-                                deploy_data.profile_name.to_string(),
-                                deploy_data.node_name.to_string(),
-                                e,
-                            )
-                        })?;
+                let mut rollback_complete = HashMap::new();
+                let mut retained_hosts = std::collections::HashSet::new();
+                let mut rollback_error = None;
+                for (index, (previous_data, previous_defs, previous_closure)) in
+                    succeeded.iter().enumerate()
+                {
+                    if !previous_data.merged_settings.auto_rollback.unwrap_or(true) {
+                        retained_hosts.insert(previous_data.node_name.clone());
+                        continue;
                     }
+                    rollback_complete
+                        .entry(previous_data.node_name.clone())
+                        .or_insert(true);
+                    if let Err(error) = deploy::deploy::revoke(
+                        previous_data,
+                        previous_defs,
+                        previous_closure,
+                        demarcate_output,
+                    )
+                    .await
+                    {
+                        let error = RunDeployError::RevokeProfile(
+                            previous_data.profile_name.to_string(),
+                            previous_data.node_name.to_string(),
+                            error,
+                        );
+                        rollback_complete.insert(previous_data.node_name.clone(), false);
+                        output.failed(&previous_data.node_name, error.to_string());
+                        for (pending_data, _, _) in succeeded.iter().skip(index + 1) {
+                            if pending_data.merged_settings.auto_rollback.unwrap_or(true) {
+                                rollback_complete.insert(pending_data.node_name.clone(), false);
+                            } else {
+                                retained_hosts.insert(pending_data.node_name.clone());
+                            }
+                        }
+                        rollback_error = Some(error);
+                        break;
+                    }
+                }
+
+                for (host, rollback_succeeded) in rollback_complete {
+                    if matches!(output.outcomes.get(&host), Some(HostOutcome::Failed(_))) {
+                        continue;
+                    }
+                    if retained_hosts.contains(&host) {
+                        output.failed(&host, "rollback left some profiles active".into());
+                    } else if rollback_succeeded {
+                        output.skipped(&host, "rolled back after another host failed".into());
+                    } else {
+                        output.failed(&host, "rollback did not restore all profiles".into());
+                    }
+                }
+                if let Some(error) = rollback_error {
+                    return Err(error);
                 }
                 return Err(RunDeployError::Rollback(deploy_data.node_name.to_string()));
             }
@@ -1106,7 +1407,14 @@ async fn run_deploy(
                 e,
             ));
         }
-        succeeded.push((deploy_data, deploy_defs, closure.as_str()))
+        succeeded.push((deploy_data, deploy_defs, closure.as_str()));
+        let has_more_profiles = parts
+            .iter()
+            .skip(index + 1)
+            .any(|(_, next_data, _)| next_data.node_name == deploy_data.node_name);
+        if !has_more_profiles {
+            output.completed(&deploy_data.node_name, dry_activate, boot);
+        }
     }
 
     if !failed_nodes.is_empty() {
@@ -1116,12 +1424,6 @@ async fn run_deploy(
             .collect();
         nodes.sort_unstable();
         nodes.dedup();
-        let deployed: Vec<&str> = nodes
-            .iter()
-            .copied()
-            .filter(|n| !failed_nodes.iter().any(|f| f == n))
-            .collect();
-        info!("Deployed {} nodes: {}", deployed.len(), deployed.join(", "));
         return Err(RunDeployError::NodesFailed(failed_nodes, nodes.len()));
     }
 
@@ -1156,10 +1458,11 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         None => Opts::parse(),
     };
 
-    let (mp, _handle) = deploy::init_logger(
+    let (mp, _handle) = deploy::init_logger_with_quiet(
         opts.debug_logs,
         opts.log_dir.as_deref(),
         &deploy::LoggerType::Deploy,
+        !opts.verbose && !opts.debug_logs,
     )?;
 
     let deploys = opts
@@ -1250,10 +1553,124 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         opts.keep_going,
         opts.no_progress,
         !opts.no_demarcate_output,
+        opts.verbose || opts.debug_logs,
         opts.copy_timeout,
         mp,
     )
     .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::DeploymentOutput;
+
+    #[test]
+    fn host_error_status_is_one_line() {
+        let status = super::format_host_outcome(
+            "bad",
+            &super::HostOutcome::Failed("failure\nssh command details".into()),
+        );
+        assert!(!status.contains('\n'));
+        assert!(status.contains("failure"));
+        assert!(!status.contains("ssh command details"));
+    }
+
+    #[test]
+    fn deploy_start_uses_singular_host_label() {
+        assert_eq!(super::host_count_label(1), "host");
+        assert_eq!(super::host_count_label(2), "hosts");
+    }
+
+    #[test]
+    fn concurrent_tty_progress_is_limited_to_detailed_output() {
+        assert!(!super::should_use_progress(false, false, 2, true));
+        assert!(super::should_use_progress(true, false, 2, true));
+    }
+
+    #[test]
+    fn failfast_build_failure_reports_failed_and_unvisited_hosts() {
+        let mut output =
+            DeploymentOutput::new(vec!["build-failed".into(), "not-started".into()], false);
+        output.failed("build-failed", "build failed".into());
+        let lines = output.render_lines();
+        assert!(lines[0].contains("failed"));
+        assert!(lines[1].contains("skipped"));
+        assert!(lines.last().unwrap().contains("build-failed"));
+        assert!(lines.last().unwrap().contains("not-started"));
+    }
+
+    #[test]
+    fn failfast_activation_failure_reports_failed_and_unvisited_hosts() {
+        let mut output = DeploymentOutput::new(
+            vec!["activation-failed".into(), "not-started".into()],
+            false,
+        );
+        output.failed("activation-failed", "activation failed".into());
+        let lines = output.render_lines();
+        assert!(lines[0].contains("activation failed"));
+        assert!(lines[1].contains("skipped"));
+        assert!(lines.last().unwrap().contains("activation-failed"));
+        assert!(lines.last().unwrap().contains("not-started"));
+    }
+
+    #[test]
+    fn normal_summary_omits_zero_outcome_categories() {
+        let mut output = DeploymentOutput::new(vec!["alpha".into(), "beta".into()], false);
+        output.completed("alpha", false, false);
+        output.completed("beta", false, false);
+        let summary = output.render_lines().last().unwrap().clone();
+        assert!(summary.contains("2 activated"));
+        assert!(!summary.contains("0 dry-run complete"));
+        assert!(!summary.contains("0 ready for next boot"));
+    }
+
+    #[test]
+    fn dry_run_and_boot_report_non_activation_outcomes() {
+        let mut output = DeploymentOutput::new(vec!["dry".into(), "boot".into()], false);
+        output.completed("dry", true, false);
+        output.completed("boot", false, true);
+        let lines = output.render_lines();
+        assert!(lines[0].contains("dry-run complete"));
+        assert!(lines[1].contains("next boot"));
+        let summary = lines.last().unwrap();
+        assert!(summary.contains("1 dry-run complete"));
+        assert!(summary.contains("1 ready for next boot"));
+    }
+
+    #[test]
+    fn rollback_disabled_leaves_completed_host_activated() {
+        let mut output = DeploymentOutput::new(vec!["retained".into()], true);
+        output.completed("retained", false, false);
+        let lines = output.render_lines();
+        assert!(lines[0].contains("activated"));
+        assert!(lines.last().unwrap().contains("1 activated"));
+        assert!(!lines.last().unwrap().contains("failed"));
+    }
+
+    #[test]
+    fn rollback_possible_defers_success_until_truthful_final_state() {
+        let mut output = DeploymentOutput::new(vec!["alpha".into()], true);
+        output.completed("alpha", false, false);
+        assert!(!output.reported_hosts.contains("alpha"));
+        output.skipped("alpha", "rolled back after another host failed".into());
+        let lines = output.render_lines();
+        assert!(lines[0].contains("rolled back"));
+        assert!(lines.last().unwrap().contains("1 skipped (alpha)"));
+    }
+
+    #[test]
+    fn unreachable_hosts_are_skipped_and_included_in_failed_summary() {
+        let mut output = DeploymentOutput::new(vec!["silent".into(), "ready".into()], false);
+        output.skipped_failure("silent", "did not answer".into());
+        output.completed("ready", false, false);
+        let lines = output.render_lines();
+        assert!(lines[0].contains("skipped"));
+        assert!(lines[1].contains("activated"));
+        let summary = lines.last().unwrap();
+        assert!(summary.contains("silent"));
+        assert!(summary.contains("1 activated"));
+        assert!(summary.contains("1 failed"));
+    }
 }

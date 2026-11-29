@@ -117,6 +117,7 @@ pub struct PushProfileData {
     pub keep_result: bool,
     pub result_path: Option<String>,
     pub extra_build_args: Vec<String>,
+    pub verbose: bool,
     /// Host that builds this profile instead of the deploying machine. When it
     /// isn't the node itself, the result is copied from it to the node.
     pub build_host: Option<BuildHost>,
@@ -156,10 +157,12 @@ pub async fn build_profile_locally(
     data: &PushProfileData,
     derivation_name: &str,
 ) -> Result<String, PushProfileError> {
-    info!(
-        "Building profile `{}` for node `{}`",
-        data.deploy_data.profile_name, data.deploy_data.node_name
-    );
+    if data.verbose {
+        info!(
+            "Building profile `{}` for node `{}`",
+            data.deploy_data.profile_name, data.deploy_data.node_name
+        );
+    }
 
     let mut build_command = if data.supports_flakes {
         Command::new("nix")
@@ -195,14 +198,15 @@ pub async fn build_profile_locally(
         (false, true) => build_command.arg("--no-link"),
     };
 
+    if !data.verbose {
+        build_command.arg("--quiet");
+    }
     build_command.args(data.extra_build_args.clone());
 
     debug!("build command: {:?}", build_command);
 
-    // Capture stdout so we can read the realised store path. When a progress
-    // bar is attached, stderr is also piped and routed through the spinner's
-    // message via `update_pb_with_child_output`; otherwise stderr is left
-    // inherited so nix's native build logs stream straight to the terminal.
+    // Capture stdout for the realised path. With a progress bar, route stderr
+    // through the spinner; otherwise keep Nix warnings and errors inherited.
     let build_output = if let Some(pb) = &data.deploy_data.progressbar {
         // `internal-json` gives us structured progress to render in the spinner
         // instead of nix's own (terminal-drawing) progress bar.
@@ -513,10 +517,12 @@ pub async fn build_profile_remotely(
         .build_host
         .clone()
         .unwrap_or_else(|| BuildHost::of_node(data));
-    info!(
-        "Building profile `{}` for node `{}` on `{}`",
-        data.deploy_data.profile_name, data.deploy_data.node_name, build_host.hostname
-    );
+    if data.verbose {
+        info!(
+            "Building profile `{}` for node `{}` on `{}`",
+            data.deploy_data.profile_name, data.deploy_data.node_name, build_host.hostname
+        );
+    }
     let store_address = build_host.store();
 
     let ssh_opts_str = build_host.ssh_opts.join(" ");
@@ -573,7 +579,11 @@ pub async fn build_profile_remotely(
             .arg("auto")
             .arg("--store")
             .arg(&store_address)
-            .arg("--print-out-paths")
+            .arg("--print-out-paths");
+        if !data.verbose {
+            build_command.arg("--quiet");
+        }
+        build_command
             .args(data.extra_build_args.clone())
             .env("NIX_SSHOPTS", ssh_opts_str.clone());
 

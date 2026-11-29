@@ -139,11 +139,12 @@ use log::Log;
 pub struct LogWrapper {
     bar: MultiProgress,
     log: Box<dyn Log>,
+    quiet: bool,
 }
 
 impl LogWrapper {
-    pub fn new(bar: MultiProgress, log: Box<dyn Log>) -> Self {
-        Self { bar, log }
+    pub fn new(bar: MultiProgress, log: Box<dyn Log>, quiet: bool) -> Self {
+        Self { bar, log, quiet }
     }
 
     pub fn try_init(self) -> Result<(), log::SetLoggerError> {
@@ -176,7 +177,9 @@ impl Log for LogWrapper {
     }
 
     fn log(&self, record: &log::Record) {
-        if self.log.enabled(record.metadata()) {
+        if self.log.enabled(record.metadata())
+            && (!self.quiet || record.level() != log::Level::Info)
+        {
             self.bar.suspend(|| self.log.log(record))
         }
     }
@@ -191,6 +194,15 @@ pub fn init_logger(
     log_dir: Option<&str>,
     logger_type: &LoggerType,
 ) -> Result<(MultiProgress, ReconfigurationHandle), FlexiLoggerError> {
+    init_logger_with_quiet(debug_logs, log_dir, logger_type, false)
+}
+
+pub(crate) fn init_logger_with_quiet(
+    debug_logs: bool,
+    log_dir: Option<&str>,
+    logger_type: &LoggerType,
+    quiet: bool,
+) -> Result<(MultiProgress, ReconfigurationHandle), FlexiLoggerError> {
     let logger_formatter = match &logger_type {
         LoggerType::Deploy => logger_formatter_deploy,
         LoggerType::Activate => logger_formatter_activate,
@@ -204,9 +216,12 @@ pub fn init_logger(
             .format_for_stderr(logger_formatter)
             .set_palette("196;208;51;7;8".to_string())
             .directory(log_dir)
-            .duplicate_to_stderr(match debug_logs {
-                true => Duplicate::Debug,
-                false => Duplicate::Info,
+            .duplicate_to_stderr(if quiet {
+                Duplicate::Warn
+            } else if debug_logs {
+                Duplicate::Debug
+            } else {
+                Duplicate::Info
             })
             .print_message();
 
@@ -230,7 +245,9 @@ pub fn init_logger(
     };
 
     let multi = MultiProgress::new();
-    LogWrapper::new(multi.clone(), logger).try_init().unwrap();
+    LogWrapper::new(multi.clone(), logger, quiet && log_dir.is_none())
+        .try_init()
+        .unwrap();
 
     Ok((multi, handle))
 }

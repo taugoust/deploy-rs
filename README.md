@@ -40,6 +40,10 @@ You can also filter which profiles are deployed by group using `deploy --groups 
 
 If you require a signing key to push closures to your server, specify the path to it in the `LOCAL_KEY` environment variable.
 
+Deploy output is concise by default: it shows a start line, one final result per host,
+warnings and errors, and a summary of failed hosts. Use `--verbose` to restore the detailed
+plan and per-step/remote output. `--debug-logs` continues to enable debug logging.
+
 Check out `deploy --help` for CLI flags! Remember to check there before making one-time changes to things like hostnames.
 
 There is also an `activate` binary though this should be ignored, it is only used internally (on the deployed system) and for testing/hacking purposes.

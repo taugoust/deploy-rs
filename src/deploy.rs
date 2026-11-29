@@ -505,6 +505,201 @@ async fn read_remote_process_child(
     result
 }
 
+#[derive(Default)]
+struct CapturedOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    replayed_stdout: usize,
+    replayed_stderr: usize,
+    passthrough: bool,
+}
+
+impl CapturedOutput {
+    fn replay_pending(&mut self, demarcate: bool) {
+        use std::io::Write;
+        let stdout_bytes = format_output(&self.stdout[self.replayed_stdout..], demarcate);
+        let stderr_bytes = format_output(&self.stderr[self.replayed_stderr..], demarcate);
+        self.replayed_stdout = self.stdout.len();
+        self.replayed_stderr = self.stderr.len();
+        let _ = std::io::stdout().write_all(&stdout_bytes);
+        let _ = std::io::stderr().write_all(&stderr_bytes);
+    }
+
+    fn replay_then_passthrough(&mut self, demarcate: bool) {
+        self.replay_pending(demarcate);
+        self.passthrough = true;
+    }
+}
+
+fn replay_wait_failure(
+    activation: &std::sync::Arc<std::sync::Mutex<CapturedOutput>>,
+    wait: &std::sync::Arc<std::sync::Mutex<CapturedOutput>>,
+    demarcate: bool,
+) {
+    activation
+        .lock()
+        .expect("activation output lock")
+        .replay_then_passthrough(demarcate);
+    wait.lock()
+        .expect("wait output lock")
+        .replay_pending(demarcate);
+}
+
+fn bytes_after_replay(line: &[u8], line_start: usize, replayed_through: usize) -> (&[u8], bool) {
+    let skip = replayed_through.saturating_sub(line_start).min(line.len());
+    (&line[skip..], skip == 0)
+}
+
+fn format_output(bytes: &[u8], demarcate: bool) -> Vec<u8> {
+    if demarcate {
+        bytes
+            .split_inclusive(|byte| *byte == 10)
+            .flat_map(|line| ["📠 ".as_bytes(), line])
+            .flatten()
+            .copied()
+            .collect()
+    } else {
+        bytes.to_vec()
+    }
+}
+
+#[cfg(test)]
+fn replay_if_failed(
+    output: &CapturedOutput,
+    failed: bool,
+    verbose: bool,
+    demarcate: bool,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+) {
+    if !failed || verbose {
+        return;
+    }
+    let _ = stdout.write_all(&format_output(&output.stdout, demarcate));
+    let _ = stderr.write_all(&format_output(&output.stderr, demarcate));
+}
+
+async fn capture_reader<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    stderr: bool,
+    shared: std::sync::Arc<std::sync::Mutex<CapturedOutput>>,
+    demarcate: bool,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut pending = Vec::new();
+    let mut line_start = 0;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        {
+            let mut captured = shared.lock().expect("captured output lock");
+            let stream = if stderr {
+                &mut captured.stderr
+            } else {
+                &mut captured.stdout
+            };
+            stream.extend_from_slice(&buffer[..count]);
+        }
+        pending.extend_from_slice(&buffer[..count]);
+        while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=index).collect();
+            let (passthrough, replayed_through) = {
+                let output = shared.lock().expect("captured output lock");
+                (
+                    output.passthrough,
+                    if stderr {
+                        output.replayed_stderr
+                    } else {
+                        output.replayed_stdout
+                    },
+                )
+            };
+            if passthrough {
+                let (remaining, starts_line) =
+                    bytes_after_replay(&line, line_start, replayed_through);
+                if !remaining.is_empty() {
+                    write_remote_line(remaining, stderr, demarcate && starts_line);
+                }
+            } else if remote_line_is_important(&line) {
+                write_remote_line(&line, stderr, demarcate);
+            }
+            line_start += line.len();
+        }
+    }
+    if !pending.is_empty() {
+        let (passthrough, replayed_through) = {
+            let output = shared.lock().expect("captured output lock");
+            (
+                output.passthrough,
+                if stderr {
+                    output.replayed_stderr
+                } else {
+                    output.replayed_stdout
+                },
+            )
+        };
+        if passthrough {
+            let (remaining, starts_line) =
+                bytes_after_replay(&pending, line_start, replayed_through);
+            if !remaining.is_empty() {
+                write_remote_line(remaining, stderr, demarcate && starts_line);
+            }
+        } else if remote_line_is_important(&pending) {
+            write_remote_line(&pending, stderr, demarcate);
+        }
+    }
+    Ok(())
+}
+
+fn should_replay_captured_output(success: bool, verbose: bool) -> bool {
+    !success && !verbose
+}
+
+fn remote_line_is_important(line: &[u8]) -> bool {
+    let line = String::from_utf8_lossy(line);
+    let trimmed = line.trim_start().to_ascii_lowercase();
+    let uppercase = line.to_ascii_uppercase();
+    trimmed.starts_with("warning:")
+        || trimmed.starts_with("error:")
+        || uppercase.contains("WARNING:")
+        || uppercase.contains("ERROR:")
+        || ["[WARN]", "[ERROR]", "⚠", "❌", " WARN", " ERROR"]
+            .iter()
+            .any(|marker| uppercase.contains(marker))
+}
+
+fn write_remote_line(line: &[u8], stderr: bool, demarcate: bool) {
+    use std::io::Write;
+    let mut output: Box<dyn std::io::Write> = if stderr {
+        Box::new(std::io::stderr())
+    } else {
+        Box::new(std::io::stdout())
+    };
+    if demarcate {
+        let _ = output.write_all("📠 ".as_bytes());
+    }
+    let _ = output.write_all(line);
+}
+
+async fn run_captured_remote_process(
+    mut child: tokio::process::Child,
+    shared: std::sync::Arc<std::sync::Mutex<CapturedOutput>>,
+    demarcate: bool,
+) -> Result<std::process::ExitStatus, std::io::Error> {
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
+    let stdout_task = capture_reader(stdout, false, shared.clone(), demarcate);
+    let stderr_task = capture_reader(stderr, true, shared, demarcate);
+    let (status, stdout, stderr) = tokio::join!(child.wait(), stdout_task, stderr_task);
+    stdout?;
+    stderr?;
+    status
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn deploy_profile(
     deploy_data: &super::DeployData,
     deploy_defs: &super::DeployDefs,
@@ -513,6 +708,7 @@ pub async fn deploy_profile(
     boot: bool,
     test: bool,
     demarcate_output: bool,
+    verbose: bool,
 ) -> Result<(), DeployProfileError> {
     if !dry_activate {
         info!(
@@ -562,10 +758,7 @@ pub async fn deploy_profile(
     ssh_activate_command
         .arg(&ssh_addr)
         .stdin(std::process::Stdio::piped());
-    if demarcate_output {
-        // Only piped when we actually plan to drain and re-print it via
-        // read_remote_process_child; otherwise leaving it inherited lets
-        // output stream directly to the terminal.
+    if demarcate_output || !verbose {
         ssh_activate_command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -600,8 +793,17 @@ pub async fn deploy_profile(
                 })?;
         }
 
-        let ssh_activate_result =
-            read_remote_process_child(ssh_activate_child, demarcate_output).await;
+        let captured_output = std::sync::Arc::new(std::sync::Mutex::new(CapturedOutput::default()));
+        let ssh_activate_result = if verbose {
+            read_remote_process_child(ssh_activate_child, demarcate_output).await
+        } else {
+            run_captured_remote_process(
+                ssh_activate_child,
+                captured_output.clone(),
+                demarcate_output,
+            )
+            .await
+        };
 
         match ssh_activate_result {
             Err(err) => {
@@ -613,12 +815,18 @@ pub async fn deploy_profile(
                 match ssh_activate_exit_status.code() {
                     Some(0) => (),
                     _exit_code => {
+                        if should_replay_captured_output(false, verbose) {
+                            captured_output
+                                .lock()
+                                .expect("activation output lock")
+                                .replay_pending(demarcate_output);
+                        }
                         return Err(DeployProfileError::SSHActivate(
                             command::CommandError::ExitStatus(
                                 ssh_activate_exit_status,
                                 format!("{:?}", ssh_activate_command),
                             ),
-                        ))
+                        ));
                     }
                 };
             }
@@ -673,7 +881,7 @@ pub async fn deploy_profile(
         ssh_wait_command
             .arg(&ssh_addr)
             .stdin(std::process::Stdio::piped());
-        if demarcate_output {
+        if demarcate_output || !verbose {
             ssh_wait_command
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
@@ -683,34 +891,28 @@ pub async fn deploy_profile(
             ssh_wait_command.arg(ssh_opt);
         }
 
-        let (send_activate, recv_activate) = tokio::sync::oneshot::channel();
-        let (send_activated, recv_activated) = tokio::sync::oneshot::channel();
+        let activation_output =
+            std::sync::Arc::new(std::sync::Mutex::new(CapturedOutput::default()));
+        let thread_output = activation_output.clone();
 
-        let thread = tokio::spawn(async move {
-            let ssh_activate_result =
-                read_remote_process_child(ssh_activate_child, demarcate_output).await;
-
-            let maybe_err = match ssh_activate_result {
-                Err(err) => Some(DeployProfileError::SSHActivate(
-                    command::CommandError::RunError(err),
-                )),
-                Ok(ref exit_status) => match exit_status.code() {
-                    Some(0) => None,
-                    _exit_code => Some(DeployProfileError::SSHActivate(
-                        command::CommandError::ExitStatus(
-                            *exit_status,
-                            format!("{:?}", ssh_activate_command),
-                        ),
-                    )),
-                },
-            };
-
-            if let Some(err) = maybe_err {
-                // The receiver is gone if the main task already returned; that is fine.
-                let _ = send_activate.send(err);
+        let mut thread = tokio::spawn(async move {
+            let status = if verbose {
+                read_remote_process_child(ssh_activate_child, demarcate_output).await
+            } else {
+                run_captured_remote_process(ssh_activate_child, thread_output, demarcate_output)
+                    .await
             }
+            .map_err(|err| DeployProfileError::SSHActivate(command::CommandError::RunError(err)))?;
 
-            let _ = send_activated.send(());
+            match status.code() {
+                Some(0) => Ok(()),
+                _ => Err(DeployProfileError::SSHActivate(
+                    command::CommandError::ExitStatus(
+                        status,
+                        format!("{:?}", ssh_activate_command),
+                    ),
+                )),
+            }
         });
 
         let mut ssh_wait_child = ssh_wait_command
@@ -733,43 +935,103 @@ pub async fn deploy_profile(
                 })?;
         }
 
-        tokio::select! {
-            x = read_remote_process_child(ssh_wait_child, demarcate_output) => {
+        let wait_output = std::sync::Arc::new(std::sync::Mutex::new(CapturedOutput::default()));
+        let early_activation = tokio::select! {
+            x = async {
+                if verbose {
+                    read_remote_process_child(ssh_wait_child, demarcate_output).await
+                } else {
+                    run_captured_remote_process(
+                        ssh_wait_child,
+                        wait_output.clone(),
+                        demarcate_output,
+                    )
+                    .await
+                }
+            } => {
                 debug!("Wait command ended");
-                let status = x.map_err(|err| DeployProfileError::SSHWait(command::CommandError::RunError(err)))?;
-                match status.code() {
-                    Some(0) => (),
-                    _exit_code => return Err(DeployProfileError::SSHWait(
-                        command::CommandError::ExitStatus(status, format!("{:?}", ssh_wait_command))
-                    )),
-                };
-            },
-            x = recv_activate => {
-                match x {
-                    Ok(err) => {
-                        debug!("Activate command exited with an error");
-                        return Err(err);
+                let status = match x {
+                    Ok(status) => status,
+                    Err(err) => {
+                        if !verbose {
+                            replay_wait_failure(
+                                &activation_output,
+                                &wait_output,
+                                demarcate_output,
+                            );
+                        }
+                        return Err(DeployProfileError::SSHWait(
+                            command::CommandError::RunError(err),
+                        ));
                     }
-                    // The sender was dropped without sending an error, which means
-                    // activation finished successfully before the wait command returned.
-                    Err(_) => debug!("Activation finished before the wait command returned"),
+                };
+                match status.code() {
+                    Some(0) => None,
+                    _ => {
+                        if !verbose {
+                            replay_wait_failure(
+                                &activation_output,
+                                &wait_output,
+                                demarcate_output,
+                            );
+                        }
+                        return Err(DeployProfileError::SSHWait(
+                            command::CommandError::ExitStatus(
+                                status,
+                                format!("{:?}", ssh_wait_command),
+                            ),
+                        ));
+                    }
                 }
             },
-        }
+            result = &mut thread => {
+                match result {
+                    Ok(Ok(())) => Some(Ok(())),
+                    Ok(Err(err)) => {
+                        if !verbose {
+                            activation_output
+                                .lock()
+                                .expect("activation output lock")
+                                .replay_pending(demarcate_output);
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        return Err(DeployProfileError::SSHActivate(
+                            command::CommandError::RunError(err.into()),
+                        ));
+                    }
+                }
+            },
+        };
 
         info!("Success activating, attempting to confirm activation");
 
-        let c = confirm_profile(deploy_data, deploy_defs, temp_path, &ssh_addr, closure).await;
-        recv_activated.await.map_err(|x| {
-            DeployProfileError::SSHActivate(command::CommandError::OtherError(
-                SSHActivateError::Timeout(x),
-            ))
-        })?;
-        c?;
+        let confirm_result =
+            confirm_profile(deploy_data, deploy_defs, temp_path, &ssh_addr, closure).await;
+        if confirm_result.is_err() && !verbose {
+            activation_output
+                .lock()
+                .expect("activation output lock")
+                .replay_then_passthrough(demarcate_output);
+        }
+        confirm_result?;
 
-        thread.await.map_err(|x| {
-            DeployProfileError::SSHActivate(command::CommandError::RunError(x.into()))
-        })?;
+        let activation_result = match early_activation {
+            Some(result) => result,
+            None => thread.await.map_err(|err| {
+                DeployProfileError::SSHActivate(command::CommandError::RunError(err.into()))
+            })?,
+        };
+        if let Err(err) = activation_result {
+            if !verbose {
+                activation_output
+                    .lock()
+                    .expect("activation output lock")
+                    .replay_pending(demarcate_output);
+            }
+            return Err(err);
+        }
     }
 
     Ok(())
@@ -872,6 +1134,172 @@ pub async fn revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quiet_capture_keeps_output_for_failure_replay() {
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("printf 'activation log'; printf 'remote warning\\n' >&2; exit 1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = std::sync::Arc::new(std::sync::Mutex::new(CapturedOutput::default()));
+        let status = run_captured_remote_process(child, output.clone(), true)
+            .await
+            .unwrap();
+        let output = output.lock().unwrap();
+
+        assert!(!status.success());
+        assert_eq!(output.stdout, b"activation log");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("remote warning"));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        replay_if_failed(
+            &output,
+            !status.success(),
+            false,
+            true,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(stdout, "📠 activation log".as_bytes());
+        assert!(String::from_utf8(stderr)
+            .unwrap()
+            .contains("remote warning"));
+    }
+
+    #[tokio::test]
+    async fn waiter_success_does_not_hide_late_activation_failure() {
+        let activation_output =
+            std::sync::Arc::new(std::sync::Mutex::new(CapturedOutput::default()));
+        let activation = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 0.1; printf 'late activation failure\\n'; exit 23")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut activation_task = tokio::spawn(run_captured_remote_process(
+            activation,
+            activation_output.clone(),
+            true,
+        ));
+        let waiter = Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let wait_output = std::sync::Arc::new(std::sync::Mutex::new(CapturedOutput::default()));
+        let wait_task = run_captured_remote_process(waiter, wait_output, true);
+
+        tokio::select! {
+            status = wait_task => assert!(status.unwrap().success()),
+            _ = &mut activation_task => panic!("activation completed first"),
+        }
+        let activation_status = activation_task.await.unwrap().unwrap();
+        assert_eq!(activation_status.code(), Some(23));
+        let captured = activation_output.lock().unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        replay_if_failed(&captured, true, false, false, &mut stdout, &mut stderr);
+        assert!(String::from_utf8(stdout)
+            .unwrap()
+            .contains("late activation failure"));
+    }
+
+    #[tokio::test]
+    async fn waiter_failure_replays_current_output_and_drains_later_output() {
+        let activation_output =
+            std::sync::Arc::new(std::sync::Mutex::new(CapturedOutput::default()));
+        let activation = Command::new("sh")
+            .arg("-c")
+            .arg("printf 'before\\n'; sleep 0.05; printf 'after\\n'; exit 0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let activation_task = tokio::spawn(run_captured_remote_process(
+            activation,
+            activation_output.clone(),
+            true,
+        ));
+        let waiter = Command::new("sh")
+            .arg("-c")
+            .arg("printf 'wait error\\n' >&2; exit 1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let wait_output = std::sync::Arc::new(std::sync::Mutex::new(CapturedOutput::default()));
+        assert!(
+            !run_captured_remote_process(waiter, wait_output.clone(), true)
+                .await
+                .unwrap()
+                .success()
+        );
+        replay_wait_failure(&activation_output, &wait_output, false);
+        assert!(activation_task.await.unwrap().unwrap().success());
+        let captured = activation_output.lock().unwrap();
+        assert!(String::from_utf8_lossy(&captured.stdout).contains("before"));
+        assert!(String::from_utf8_lossy(&captured.stdout).contains("after"));
+    }
+
+    #[test]
+    fn successful_capture_is_suppressed_unless_verbose() {
+        let output = CapturedOutput {
+            stdout: b"success log".to_vec(),
+            ..CapturedOutput::default()
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        replay_if_failed(&output, false, false, true, &mut stdout, &mut stderr);
+        replay_if_failed(&output, true, true, true, &mut stdout, &mut stderr);
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn passthrough_does_not_repeat_a_replayed_partial_line() {
+        let partial = b"activation started";
+        let completed = b"activation started later failure\\n";
+        let (remaining, starts_line) = bytes_after_replay(completed, 0, partial.len());
+        assert_eq!(remaining, b" later failure\\n");
+        assert!(!starts_line);
+    }
+
+    #[test]
+    fn replayed_partial_chunk_is_not_emitted_twice() {
+        let partial = b"activation started";
+        let mut completed = partial.to_vec();
+        completed.extend_from_slice(b" later failure");
+        completed.push(10);
+        let (remaining, starts_line) = bytes_after_replay(&completed, 0, partial.len());
+        assert!(remaining.starts_with(b" later failure"));
+        assert_eq!(remaining.last(), Some(&10));
+        assert!(!starts_line);
+    }
+
+    #[test]
+    fn standard_remote_warning_and_error_prefixes_are_important() {
+        assert!(remote_line_is_important(b"  Warning: watch out\\n"));
+        assert!(remote_line_is_important(b"error: activation failed\\n"));
+        let mut colored_warning = [27, b'[', b'3', b'3', b'm'].to_vec();
+        colored_warning.extend_from_slice(b"Warning: colored warning");
+        assert!(remote_line_is_important(&colored_warning));
+        assert!(!remote_line_is_important(b"ordinary output\\n"));
+    }
+
+    #[tokio::test]
+    async fn verbose_remote_output_streams_with_demarcation() {
+        let mut output = Vec::new();
+        forward_reader(&b"remote output\\n"[..], &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, "📠 remote output\\n".as_bytes());
+    }
 
     #[tokio::test]
     async fn test_forward_reader_prefixes_each_line() {
