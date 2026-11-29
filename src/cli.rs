@@ -48,6 +48,9 @@ pub struct Opts {
     #[arg(last = true)]
     extra_build_args: Vec<String>,
 
+    /// Print detailed deployment output
+    #[arg(short, long)]
+    verbose: bool,
     /// Print debug logs to output
     #[arg(short, long)]
     debug_logs: bool,
@@ -380,6 +383,67 @@ struct PromptPart<'a> {
     ssh_opts: &'a [String],
 }
 
+fn output_summary(message: impl std::fmt::Display) {
+    eprintln!("🚀 ℹ️ [deploy] [INFO] {}", message);
+}
+
+fn host_names(
+    parts: &[(
+        &deploy::DeployFlake<'_>,
+        deploy::DeployData,
+        deploy::DeployDefs,
+    )],
+) -> Vec<String> {
+    let mut hosts: Vec<String> = parts
+        .iter()
+        .map(|(_, data, _)| data.node_name.clone())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+fn host_outcome(host: &str, failure: Option<&str>, skipped: Option<&str>) -> String {
+    if let Some(reason) = skipped {
+        format!("{} skipped: {}", host, reason)
+    } else if let Some(reason) = failure {
+        format!("{} failed: {}", host, reason)
+    } else {
+        format!("{} activated", host)
+    }
+}
+
+fn deployment_summary(hosts: usize, failed: &[String]) -> String {
+    if failed.is_empty() {
+        format!("Deployment finished: {} hosts activated", hosts)
+    } else {
+        format!(
+            "Deployment finished: {} activated, {} failed ({})",
+            hosts - failed.len(),
+            failed.len(),
+            failed.join(", ")
+        )
+    }
+}
+
+fn profile_summary(
+    parts: &[(
+        &deploy::DeployFlake<'_>,
+        deploy::DeployData,
+        deploy::DeployDefs,
+    )],
+) -> String {
+    let profiles: std::collections::HashSet<&str> = parts
+        .iter()
+        .map(|(_, data, _)| data.profile_name.as_str())
+        .collect();
+    if profiles.len() == 1 {
+        parts[0].1.profile_name.clone()
+    } else {
+        "deployment".to_string()
+    }
+}
+
 fn print_deployment(
     parts: &[(
         &deploy::DeployFlake<'_>,
@@ -569,6 +633,7 @@ async fn run_deploy(
     keep_going: bool,
     no_progress: bool,
     demarcate_output: bool,
+    verbose: bool,
     copy_timeout: Option<u64>,
     mp: MultiProgress,
 ) -> Result<(), RunDeployError> {
@@ -744,8 +809,15 @@ async fn run_deploy(
 
     if interactive {
         prompt_deployment(&parts[..])?;
-    } else {
+    } else if verbose || debug_logs {
         print_deployment(&parts[..])?;
+    }
+    if !verbose {
+        output_summary(format!(
+            "Deploying {} to {} hosts",
+            profile_summary(&parts),
+            host_names(&parts).len()
+        ));
     }
 
     let mut push_data: Vec<deploy::push::PushProfileData> = parts
@@ -760,6 +832,7 @@ async fn run_deploy(
                 keep_result,
                 result_path: result_path.map(str::to_string),
                 extra_build_args: extra_build_args.to_vec(),
+                verbose: verbose || debug_logs,
                 build_host: None,
                 copy_timeout: copy_timeout.map(std::time::Duration::from_secs),
             },
@@ -869,11 +942,6 @@ async fn run_deploy(
                             profile.deploy_data.progressbar = Some(pb.clone());
                         }
 
-                        info!(
-                            "starting build of profile {} on node {}",
-                            profilename, nodename
-                        );
-
                         match deploy::push::build_profile(&profile).await {
                             // Copies to other nodes run while the next profile builds.
                             Ok(closure) => {
@@ -938,10 +1006,6 @@ async fn run_deploy(
                     data.deploy_data.progressbar = Some(pb.clone());
                     Some(pb)
                 } else {
-                    info!(
-                        "Building profile `{}` for node `{}`",
-                        profile_name, node_name
-                    );
                     None
                 };
 
@@ -1006,14 +1070,22 @@ async fn run_deploy(
     let mut closures: HashMap<(String, String), String> = HashMap::new();
     // Failed nodes, in the order they failed
     let mut failed_nodes: Vec<String> = Vec::new();
+    let mut failure_reasons = HashMap::new();
+    let mut skipped_reasons = HashMap::new();
     for node in unreachable {
-        error!("{}", RunDeployError::Unreachable(node.clone()));
+        let error = RunDeployError::Unreachable(node.clone());
+        error!("{}", error);
+        failure_reasons.insert(node.clone(), error.to_string());
+        skipped_reasons.insert(node.clone(), error.to_string());
         failed_nodes.push(node);
     }
     let mut record_failure = |e: RunDeployError| -> Result<(), RunDeployError> {
         match e.node_name() {
             Some(node) if keep_going => {
                 error!("{}", e);
+                failure_reasons
+                    .entry(node.to_string())
+                    .or_insert_with(|| e.to_string());
                 if !failed_nodes.iter().any(|n| n == node) {
                     failed_nodes.push(node.to_string());
                 }
@@ -1044,7 +1116,9 @@ async fn run_deploy(
     // Rollbacks adhere to the global seeting to auto_rollback and secondary
     // the profile's configuration
     let mut succeeded: Vec<(&deploy::DeployData, &deploy::DeployDefs, &str)> = vec![];
-    for (_, deploy_data, deploy_defs) in &parts {
+    let hosts = host_names(&parts);
+    let mut reported_hosts = std::collections::HashSet::new();
+    for (index, (_, deploy_data, deploy_defs)) in parts.iter().enumerate() {
         // A node whose build failed, or whose earlier profile failed to
         // activate, is skipped entirely
         if failed_nodes.contains(&deploy_data.node_name) {
@@ -1064,11 +1138,18 @@ async fn run_deploy(
             boot,
             test,
             demarcate_output,
+            verbose,
         )
         .await
         {
             error!("{}", e);
             if keep_going {
+                let reason = failure_reasons
+                    .entry(deploy_data.node_name.clone())
+                    .or_insert_with(|| e.to_string())
+                    .clone();
+                output_summary(host_outcome(&deploy_data.node_name, Some(&reason), None));
+                reported_hosts.insert(deploy_data.node_name.clone());
                 failed_nodes.push(deploy_data.node_name.clone());
                 continue;
             }
@@ -1106,7 +1187,25 @@ async fn run_deploy(
                 e,
             ));
         }
-        succeeded.push((deploy_data, deploy_defs, closure.as_str()))
+        succeeded.push((deploy_data, deploy_defs, closure.as_str()));
+        let has_more_profiles = parts
+            .iter()
+            .skip(index + 1)
+            .any(|(_, next_data, _)| next_data.node_name == deploy_data.node_name);
+        if !has_more_profiles {
+            output_summary(host_outcome(&deploy_data.node_name, None, None));
+            reported_hosts.insert(deploy_data.node_name.clone());
+        }
+    }
+
+    for host in &hosts {
+        if reported_hosts.insert(host.clone()) {
+            output_summary(host_outcome(
+                host,
+                failure_reasons.get(host).map(String::as_str),
+                skipped_reasons.get(host).map(String::as_str),
+            ));
+        }
     }
 
     if !failed_nodes.is_empty() {
@@ -1121,10 +1220,14 @@ async fn run_deploy(
             .copied()
             .filter(|n| !failed_nodes.iter().any(|f| f == n))
             .collect();
-        info!("Deployed {} nodes: {}", deployed.len(), deployed.join(", "));
+        output_summary(deployment_summary(
+            deployed.len() + failed_nodes.len(),
+            &failed_nodes,
+        ));
         return Err(RunDeployError::NodesFailed(failed_nodes, nodes.len()));
     }
 
+    output_summary(deployment_summary(hosts.len(), &[]));
     Ok(())
 }
 
@@ -1156,10 +1259,11 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         None => Opts::parse(),
     };
 
-    let (mp, _handle) = deploy::init_logger(
+    let (mp, _handle) = deploy::init_logger_with_quiet(
         opts.debug_logs,
         opts.log_dir.as_deref(),
         &deploy::LoggerType::Deploy,
+        !opts.verbose && !opts.debug_logs,
     )?;
 
     let deploys = opts
@@ -1250,10 +1354,26 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         opts.keep_going,
         opts.no_progress,
         !opts.no_demarcate_output,
+        opts.verbose || opts.debug_logs,
         opts.copy_timeout,
         mp,
     )
     .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::{deployment_summary, host_outcome};
+
+    #[test]
+    fn host_summary_covers_activated_failed_and_skipped_hosts() {
+        assert!(host_outcome("alpha", None, None).contains("activated"));
+        assert!(host_outcome("beta", Some("copy failed"), None).contains("copy failed"));
+        assert!(host_outcome("gamma", None, Some("did not answer")).contains("skipped"));
+        let summary = deployment_summary(3, &["beta".to_string()]);
+        assert!(summary.contains("beta"));
+        assert!(summary.contains("failed"));
+    }
 }
