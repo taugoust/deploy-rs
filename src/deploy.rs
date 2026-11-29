@@ -545,6 +545,11 @@ fn replay_wait_failure(
         .replay_pending(demarcate);
 }
 
+fn bytes_after_replay(line: &[u8], line_start: usize, replayed_through: usize) -> (&[u8], bool) {
+    let skip = replayed_through.saturating_sub(line_start).min(line.len());
+    (&line[skip..], skip == 0)
+}
+
 fn format_output(bytes: &[u8], demarcate: bool) -> Vec<u8> {
     if demarcate {
         bytes
@@ -582,6 +587,7 @@ async fn capture_reader<R: tokio::io::AsyncRead + Unpin>(
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
     let mut pending = Vec::new();
+    let mut line_start = 0;
     let mut buffer = [0u8; 8192];
     loop {
         let count = reader.read(&mut buffer).await?;
@@ -600,15 +606,48 @@ async fn capture_reader<R: tokio::io::AsyncRead + Unpin>(
         pending.extend_from_slice(&buffer[..count]);
         while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = pending.drain(..=index).collect();
-            let passthrough = shared.lock().expect("captured output lock").passthrough;
-            if passthrough || remote_line_is_important(&line) {
+            let (passthrough, replayed_through) = {
+                let output = shared.lock().expect("captured output lock");
+                (
+                    output.passthrough,
+                    if stderr {
+                        output.replayed_stderr
+                    } else {
+                        output.replayed_stdout
+                    },
+                )
+            };
+            if passthrough {
+                let (remaining, starts_line) =
+                    bytes_after_replay(&line, line_start, replayed_through);
+                if !remaining.is_empty() {
+                    write_remote_line(remaining, stderr, demarcate && starts_line);
+                }
+            } else if remote_line_is_important(&line) {
                 write_remote_line(&line, stderr, demarcate);
             }
+            line_start += line.len();
         }
     }
     if !pending.is_empty() {
-        let passthrough = shared.lock().expect("captured output lock").passthrough;
-        if passthrough || remote_line_is_important(&pending) {
+        let (passthrough, replayed_through) = {
+            let output = shared.lock().expect("captured output lock");
+            (
+                output.passthrough,
+                if stderr {
+                    output.replayed_stderr
+                } else {
+                    output.replayed_stdout
+                },
+            )
+        };
+        if passthrough {
+            let (remaining, starts_line) =
+                bytes_after_replay(&pending, line_start, replayed_through);
+            if !remaining.is_empty() {
+                write_remote_line(remaining, stderr, demarcate && starts_line);
+            }
+        } else if remote_line_is_important(&pending) {
             write_remote_line(&pending, stderr, demarcate);
         }
     }
@@ -658,6 +697,7 @@ async fn run_captured_remote_process(
     status
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn deploy_profile(
     deploy_data: &super::DeployData,
     deploy_defs: &super::DeployDefs,
@@ -1217,6 +1257,27 @@ mod tests {
         replay_if_failed(&output, true, true, true, &mut stdout, &mut stderr);
         assert!(stdout.is_empty());
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn passthrough_does_not_repeat_a_replayed_partial_line() {
+        let partial = b"activation started";
+        let completed = b"activation started later failure\\n";
+        let (remaining, starts_line) = bytes_after_replay(completed, 0, partial.len());
+        assert_eq!(remaining, b" later failure\\n");
+        assert!(!starts_line);
+    }
+
+    #[test]
+    fn replayed_partial_chunk_is_not_emitted_twice() {
+        let partial = b"activation started";
+        let mut completed = partial.to_vec();
+        completed.extend_from_slice(b" later failure");
+        completed.push(10);
+        let (remaining, starts_line) = bytes_after_replay(&completed, 0, partial.len());
+        assert!(remaining.starts_with(b" later failure"));
+        assert_eq!(remaining.last(), Some(&10));
+        assert!(!starts_line);
     }
 
     #[test]
