@@ -83,8 +83,9 @@ pub struct Opts {
     #[arg(long)]
     remote_build: bool,
     /// Build each system once. Profiles for this machine's system build here,
-    /// and each other system builds on the least loaded target host of that
-    /// system that answers. The results are then copied to the other hosts.
+    /// and so do other systems whose node sets `remoteBuild = false`. Each
+    /// other system builds on the least loaded target host of that system that
+    /// answers. The results are then copied to the other hosts.
     #[arg(long, conflicts_with = "remote_build")]
     build_per_system: bool,
     /// Fail a node whose copy takes longer than this many seconds

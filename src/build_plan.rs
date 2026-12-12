@@ -5,9 +5,12 @@
 //! `--build-per-system`: build each system's profiles once.
 //!
 //! Profiles for the deploying machine's own system build locally, one after
-//! another, so the local store shares everything they have in common. Each
-//! other system builds on one target host of that system, the least loaded
-//! one that answers. The results are then copied from there to the others.
+//! another, so the local store shares everything they have in common. So do
+//! profiles of another system whose node sets `remoteBuild = false`. Their
+//! build goes through this machine's Nix and its configured builders, for
+//! targets too weak to build for themselves. Each other system builds on one
+//! target host of that system, the least loaded one that answers. The
+//! results are then copied from there to the others.
 //!
 //! Every target host is asked first. Hosts that don't answer are left out,
 //! since copying to them would hang the deploy.
@@ -70,14 +73,18 @@ pub async fn assign_build_hosts(
         if unreachable.contains(&profile.deploy_data.node_name) {
             continue;
         }
-        match profile.deploy_data.profile.profile_settings.system.clone() {
-            Some(system) if system == local => {
+        let system = profile.deploy_data.profile.profile_settings.system.clone();
+        match placement(
+            system.as_deref(),
+            &local,
+            profile.deploy_data.merged_settings.remote_build,
+        ) {
+            Placement::Here => {
                 profile.build_host = None;
                 profile.deploy_data.merged_settings.remote_build = Some(false);
             }
-            Some(system) => foreign.entry(system).or_default().push(i),
-            // A hand-written store path has no known system. Keep its settings.
-            None => (),
+            Placement::OnTarget => foreign.entry(system.unwrap()).or_default().push(i),
+            Placement::Unchanged => (),
         }
     }
 
@@ -113,6 +120,29 @@ pub async fn assign_build_hosts(
     }
 
     Ok(unreachable)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Placement {
+    /// Build through this machine's Nix, which may hand it to its builders.
+    Here,
+    /// Build on one target host of the profile's system.
+    OnTarget,
+    /// Keep the node's own settings.
+    Unchanged,
+}
+
+/// Where a profile builds. `remote_build` is the node's merged setting. An
+/// explicit `false` on another system keeps the build here, so its target
+/// never builds.
+fn placement(system: Option<&str>, local: &str, remote_build: Option<bool>) -> Placement {
+    match system {
+        // A hand-written store path has no known system.
+        None => Placement::Unchanged,
+        Some(system) if system == local => Placement::Here,
+        Some(_) if remote_build == Some(false) => Placement::Here,
+        Some(_) => Placement::OnTarget,
+    }
 }
 
 /// Load per core of each distinct host, asked in parallel. None means the
@@ -211,6 +241,42 @@ mod tests {
     fn least_loaded_keeps_the_first_on_a_tie() {
         let answers = vec![("a", Some(0.5)), ("b", Some(0.5))];
         assert_eq!(least_loaded(answers), Some("a"));
+    }
+
+    #[test]
+    fn own_system_builds_here() {
+        assert_eq!(
+            placement(Some("aarch64-darwin"), "aarch64-darwin", Some(true)),
+            Placement::Here
+        );
+    }
+
+    #[test]
+    fn other_system_builds_on_a_target() {
+        assert_eq!(
+            placement(Some("aarch64-linux"), "aarch64-darwin", Some(true)),
+            Placement::OnTarget
+        );
+        assert_eq!(
+            placement(Some("aarch64-linux"), "aarch64-darwin", None),
+            Placement::OnTarget
+        );
+    }
+
+    #[test]
+    fn other_system_without_remote_build_builds_here() {
+        assert_eq!(
+            placement(Some("aarch64-linux"), "aarch64-darwin", Some(false)),
+            Placement::Here
+        );
+    }
+
+    #[test]
+    fn unknown_system_keeps_its_settings() {
+        assert_eq!(
+            placement(None, "aarch64-darwin", Some(false)),
+            Placement::Unchanged
+        );
     }
 
     #[test]
