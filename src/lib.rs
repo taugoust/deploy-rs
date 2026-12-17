@@ -277,6 +277,7 @@ pub struct CmdOverrides {
     pub dry_activate: bool,
     pub remote_build: bool,
     pub build_per_system: bool,
+    pub builder_group: Option<String>,
 }
 
 #[derive(PartialEq, Debug)]
