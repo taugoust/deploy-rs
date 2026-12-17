@@ -137,14 +137,24 @@ pub struct BuildHost {
 impl BuildHost {
     /// The node a profile is deployed to.
     pub fn of_node(data: &PushProfileData) -> Self {
-        let hostname = match data.deploy_data.cmd_overrides.hostname {
+        let mut host = Self::of_deploy_data(&data.deploy_data);
+        host.ssh_user = data.deploy_defs.ssh_user.clone();
+        host
+    }
+
+    pub fn of_deploy_data(data: &crate::DeployData) -> Self {
+        let hostname = match data.cmd_overrides.hostname {
             Some(ref x) => x,
-            None => &data.deploy_data.node.node_settings.hostname,
+            None => &data.node.node_settings.hostname,
         };
         BuildHost {
-            ssh_user: data.deploy_defs.ssh_user.clone(),
+            ssh_user: data
+                .merged_settings
+                .ssh_user
+                .clone()
+                .unwrap_or_else(whoami::username),
             hostname: hostname.clone(),
-            ssh_opts: data.deploy_data.merged_settings.ssh_opts.clone(),
+            ssh_opts: data.merged_settings.ssh_opts.clone(),
         }
     }
 

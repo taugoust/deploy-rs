@@ -12,6 +12,10 @@
 //! target host of that system, the least loaded one that answers. The
 //! results are then copied from there to the others.
 //!
+//! With `--builder-group`, all known systems instead build on answering
+//! members of that group, excluding `remoteBuild = false`. Builders may be
+//! outside the deployment selection; missing builders fail their system.
+//!
 //! Every target host is asked first. Hosts that don't answer are left out,
 //! since copying to them would hang the deploy.
 
@@ -52,14 +56,80 @@ pub async fn local_system() -> Result<String, BuildPlanError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Sets where each profile builds. Returns the nodes that didn't answer, in
-/// the order they appear. Their profiles are left as they were.
+#[derive(Clone, Debug)]
+pub struct Builder {
+    system: String,
+    host: BuildHost,
+}
+
+/// Collect builders independently of which profiles will be deployed.
+pub fn builder_candidates(
+    data: &[crate::data::Data],
+    overrides: &crate::CmdOverrides,
+    group: &str,
+) -> Vec<Builder> {
+    let mut builders = Vec::new();
+    for data in data {
+        let mut nodes: Vec<_> = data.nodes.iter().collect();
+        nodes.sort_by_key(|(name, _)| *name);
+        for (name, node) in nodes {
+            let mut profiles: Vec<_> = node.node_settings.profiles.iter().collect();
+            profiles.sort_by_key(|(name, _)| *name);
+            for (pname, profile) in profiles {
+                let merged = crate::make_deploy_data(
+                    &data.generic_settings,
+                    node,
+                    name.clone(),
+                    profile,
+                    pname.clone(),
+                    overrides,
+                    false,
+                    None,
+                );
+                if merged.merged_settings.groups.contains(group)
+                    && merged.merged_settings.remote_build != Some(false)
+                {
+                    if let Some(system) = &profile.profile_settings.system {
+                        builders.push(Builder {
+                            system: system.clone(),
+                            host: BuildHost::of_deploy_data(&merged),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    builders
+}
+
+/// Returns nodes that didn't answer or have no answering builder.
 pub async fn assign_build_hosts(
     profiles: &mut [PushProfileData],
+    builders: Option<&[Builder]>,
 ) -> Result<Vec<String>, BuildPlanError> {
-    let local = local_system().await?;
-    let loads = probe_all(profiles.iter().map(BuildHost::of_node)).await;
+    let local = if builders.is_none() {
+        local_system().await?
+    } else {
+        String::new()
+    };
+    let loads = probe_all(
+        profiles.iter().map(BuildHost::of_node).chain(
+            builders
+                .into_iter()
+                .flatten()
+                .map(|builder| builder.host.clone()),
+        ),
+    )
+    .await;
+    Ok(assign_with_loads(profiles, builders, &local, &loads))
+}
 
+fn assign_with_loads(
+    profiles: &mut [PushProfileData],
+    builders: Option<&[Builder]>,
+    local: &str,
+    loads: &HashMap<BuildHost, Option<f64>>,
+) -> Vec<String> {
     let mut unreachable: Vec<String> = Vec::new();
     for profile in profiles.iter() {
         let node = &profile.deploy_data.node_name;
@@ -76,8 +146,9 @@ pub async fn assign_build_hosts(
         let system = profile.deploy_data.profile.profile_settings.system.clone();
         match placement(
             system.as_deref(),
-            &local,
+            local,
             profile.deploy_data.merged_settings.remote_build,
+            builders.is_some(),
         ) {
             Placement::Here => {
                 profile.build_host = None;
@@ -90,10 +161,19 @@ pub async fn assign_build_hosts(
 
     for (system, indices) in foreign {
         let mut candidates: Vec<BuildHost> = Vec::new();
-        for &i in &indices {
-            let host = BuildHost::of_node(&profiles[i]);
-            if !candidates.contains(&host) {
-                candidates.push(host);
+        if let Some(builders) = builders {
+            candidates.extend(
+                builders
+                    .iter()
+                    .filter(|builder| builder.system == system)
+                    .map(|builder| builder.host.clone()),
+            );
+        } else {
+            for &i in &indices {
+                let host = BuildHost::of_node(&profiles[i]);
+                if !candidates.contains(&host) {
+                    candidates.push(host);
+                }
             }
         }
 
@@ -113,13 +193,19 @@ pub async fn assign_build_hosts(
                     profiles[i].build_host = Some(builder.clone());
                 }
             }
-            // Every candidate answered, so this can't happen. Keep the
-            // node's own settings rather than panic.
-            None => warn!("No {} host answered", system),
+            None => {
+                warn!("No {} builder answered", system);
+                for i in indices {
+                    let node = &profiles[i].deploy_data.node_name;
+                    if !unreachable.contains(node) {
+                        unreachable.push(node.clone());
+                    }
+                }
+            }
         }
     }
 
-    Ok(unreachable)
+    unreachable
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,10 +221,16 @@ enum Placement {
 /// Where a profile builds. `remote_build` is the node's merged setting. An
 /// explicit `false` on another system keeps the build here, so its target
 /// never builds.
-fn placement(system: Option<&str>, local: &str, remote_build: Option<bool>) -> Placement {
+fn placement(
+    system: Option<&str>,
+    local: &str,
+    remote_build: Option<bool>,
+    builder_group: bool,
+) -> Placement {
     match system {
         // A hand-written store path has no known system.
         None => Placement::Unchanged,
+        Some(_) if builder_group => Placement::OnTarget,
         Some(system) if system == local => Placement::Here,
         Some(_) if remote_build == Some(false) => Placement::Here,
         Some(_) => Placement::OnTarget,
@@ -213,6 +305,185 @@ fn least_loaded<T>(answers: impl IntoIterator<Item = (T, Option<f64>)>) -> Optio
 mod tests {
     use super::*;
 
+    fn overrides() -> crate::CmdOverrides {
+        crate::CmdOverrides {
+            ssh_user: None,
+            profile_user: None,
+            ssh_opts: None,
+            groups: None,
+            fast_connection: None,
+            auto_rollback: None,
+            hostname: None,
+            magic_rollback: None,
+            temp_path: None,
+            confirm_timeout: None,
+            activation_timeout: None,
+            sudo: None,
+            interactive_sudo: None,
+            dry_activate: false,
+            remote_build: false,
+            build_per_system: true,
+            builder_group: Some("builders".into()),
+        }
+    }
+
+    fn fixture() -> crate::data::Data {
+        serde_json::from_value(serde_json::json!({
+            "sshUser": "deployer",
+            "nodes": {
+                "target": {"hostname": "target", "remoteBuild": false, "groups": "deploy", "profiles": {
+                    "system": {"path": "/nix/store/target", "system": "aarch64-linux"}
+                }},
+                "busy": {"hostname": "busy", "groups": "builders", "profiles": {
+                    "system": {"path": "", "system": "aarch64-linux"}
+                }},
+                "idle": {"hostname": "idle", "groups": "builders", "sshOpts": ["-p", "2222"], "profiles": {
+                    "system": {"path": "", "system": "aarch64-linux", "sshUser": "builder"}
+                }},
+                "excluded": {"hostname": "excluded", "groups": "builders", "remoteBuild": false, "profiles": {
+                    "system": {"path": "", "system": "aarch64-linux"}
+                }},
+                "other": {"hostname": "other", "groups": "builders", "profiles": {
+                    "system": {"path": "", "system": "x86_64-linux"}
+                }}
+            }
+        })).unwrap()
+    }
+
+    fn target(data: &crate::data::Data) -> PushProfileData {
+        let node = &data.nodes["target"];
+        let deploy_data = crate::make_deploy_data(
+            &data.generic_settings,
+            node,
+            "target".into(),
+            &node.node_settings.profiles["system"],
+            "system".into(),
+            &overrides(),
+            false,
+            None,
+        );
+        PushProfileData {
+            supports_flakes: true,
+            check_sigs: false,
+            repo: ".".into(),
+            deploy_defs: deploy_data.defs().unwrap(),
+            deploy_data,
+            keep_result: false,
+            result_path: None,
+            extra_build_args: vec![],
+            verbose: false,
+            build_host: None,
+            copy_timeout: None,
+        }
+    }
+
+    #[test]
+    fn builder_group_overrides_local_and_remote_build_placement() {
+        for remote in [None, Some(false), Some(true)] {
+            assert_eq!(
+                placement(Some("aarch64-linux"), "aarch64-linux", remote, true),
+                Placement::OnTarget
+            );
+            assert_eq!(
+                placement(Some("aarch64-linux"), "aarch64-darwin", remote, true),
+                Placement::OnTarget
+            );
+            assert_eq!(
+                placement(None, "aarch64-darwin", remote, true),
+                Placement::Unchanged
+            );
+        }
+    }
+
+    #[test]
+    fn builders_are_independent_of_deployment_selection_and_exclude_remote_build_false() {
+        let data = fixture();
+        let builders = builder_candidates(std::slice::from_ref(&data), &overrides(), "builders");
+        assert_eq!(
+            builders
+                .iter()
+                .map(|b| b.host.hostname.as_str())
+                .collect::<Vec<_>>(),
+            ["busy", "idle", "other"]
+        );
+        let mut profiles = vec![target(&data)];
+        let mut loads = HashMap::from([(BuildHost::of_node(&profiles[0]), Some(0.0))]);
+        for builder in &builders {
+            loads.insert(
+                builder.host.clone(),
+                Some(if builder.host.hostname == "busy" {
+                    2.0
+                } else {
+                    0.1
+                }),
+            );
+        }
+        assert!(
+            assign_with_loads(&mut profiles, Some(&builders), "aarch64-linux", &loads).is_empty()
+        );
+        let builder = profiles[0].build_host.as_ref().unwrap();
+        assert_eq!(builder.hostname, "idle");
+        assert_eq!(builder.ssh_user, "builder");
+        assert_eq!(builder.ssh_opts, ["-p", "2222"]);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].deploy_data.node_name, "target");
+        loads.insert(builder.clone(), None);
+        assert!(
+            assign_with_loads(&mut profiles, Some(&builders), "aarch64-darwin", &loads).is_empty()
+        );
+        assert_eq!(profiles[0].build_host.as_ref().unwrap().hostname, "busy");
+    }
+
+    #[test]
+    fn missing_or_silent_builders_fail_only_their_systems_nodes() {
+        let data = fixture();
+        let builders = builder_candidates(std::slice::from_ref(&data), &overrides(), "builders");
+        for candidates in [&builders[..], &[]] {
+            let mut profiles = vec![target(&data), target(&data)];
+            profiles[1].deploy_data.node_name = "second".into();
+            profiles[1].deploy_data.profile.profile_settings.system = Some("x86_64-linux".into());
+            let mut loads = HashMap::from([(BuildHost::of_node(&profiles[0]), Some(0.0))]);
+            for builder in &builders {
+                loads.insert(
+                    builder.host.clone(),
+                    (builder.system == "x86_64-linux").then_some(0.5),
+                );
+            }
+            let failed =
+                assign_with_loads(&mut profiles, Some(candidates), "aarch64-linux", &loads);
+            assert!(failed.contains(&"target".into()));
+            assert!(profiles[0].build_host.is_none());
+            if !candidates.is_empty() {
+                assert_eq!(failed, ["target"]);
+                assert_eq!(profiles[1].build_host.as_ref().unwrap().hostname, "other");
+            } else {
+                assert!(failed.contains(&"second".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn flag_absent_preserves_local_and_target_builds_and_unknown_settings() {
+        let data = fixture();
+        for (remote, system, expected_remote) in [
+            (Some(false), Some("aarch64-linux"), false),
+            (Some(true), Some("aarch64-linux"), true),
+            (Some(true), Some("aarch64-darwin"), false),
+            (Some(true), None, false),
+        ] {
+            let mut profiles = vec![target(&data)];
+            profiles[0].deploy_data.merged_settings.remote_build = remote;
+            profiles[0].deploy_data.profile.profile_settings.system = system.map(str::to_string);
+            let host = BuildHost::of_node(&profiles[0]);
+            let loads = HashMap::from([(host.clone(), Some(0.0))]);
+            assert!(assign_with_loads(&mut profiles, None, "aarch64-darwin", &loads).is_empty());
+            assert_eq!(profiles[0].build_host, expected_remote.then_some(host));
+            if system.is_none() {
+                assert_eq!(profiles[0].deploy_data.merged_settings.remote_build, remote);
+            }
+        }
+    }
+
     #[test]
     fn parse_load_divides_by_cores() {
         assert_eq!(parse_load("deploy-rs-load 8 4.00\n"), Some(0.5));
@@ -246,7 +517,7 @@ mod tests {
     #[test]
     fn own_system_builds_here() {
         assert_eq!(
-            placement(Some("aarch64-darwin"), "aarch64-darwin", Some(true)),
+            placement(Some("aarch64-darwin"), "aarch64-darwin", Some(true), false),
             Placement::Here
         );
     }
@@ -254,11 +525,11 @@ mod tests {
     #[test]
     fn other_system_builds_on_a_target() {
         assert_eq!(
-            placement(Some("aarch64-linux"), "aarch64-darwin", Some(true)),
+            placement(Some("aarch64-linux"), "aarch64-darwin", Some(true), false),
             Placement::OnTarget
         );
         assert_eq!(
-            placement(Some("aarch64-linux"), "aarch64-darwin", None),
+            placement(Some("aarch64-linux"), "aarch64-darwin", None, false),
             Placement::OnTarget
         );
     }
@@ -266,7 +537,7 @@ mod tests {
     #[test]
     fn other_system_without_remote_build_builds_here() {
         assert_eq!(
-            placement(Some("aarch64-linux"), "aarch64-darwin", Some(false)),
+            placement(Some("aarch64-linux"), "aarch64-darwin", Some(false), false),
             Placement::Here
         );
     }
@@ -274,7 +545,7 @@ mod tests {
     #[test]
     fn unknown_system_keeps_its_settings() {
         assert_eq!(
-            placement(None, "aarch64-darwin", Some(false)),
+            placement(None, "aarch64-darwin", Some(false), false),
             Placement::Unchanged
         );
     }

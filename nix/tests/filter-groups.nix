@@ -50,6 +50,38 @@ let
   prod = forced (filterGroups [ "prod" "web" ] deploy);
   none = forced (filterGroups [ "missing" ] deploy);
   everyone = filterGroups [ "all" ] (deploy // { groups = "all"; });
+
+  selectBuilders = args: import ../select-builders.nix ({
+    inherit filterGroups;
+    groups = [ "web" ];
+    builderGroup = "builders";
+    node = null;
+    profile = null;
+  } // args);
+  withBuilders = deploy // {
+    nodes = deploy.nodes // {
+      builder = {
+        hostname = "builder.example";
+        sshUser = "builder";
+        groups = "builders";
+        user = unevaluated;
+        profiles.system = {
+          autoRollback = unevaluated;
+          path = {
+            system = "aarch64-linux";
+            drvPath = unevaluated;
+            outPath = unevaluated;
+          };
+        };
+      };
+    };
+  };
+  builders = forced (selectBuilders { } withBuilders);
+  targeted = forced (selectBuilders { groups = null; node = "web"; } withBuilders);
+  profiled = forced (selectBuilders { node = "web"; profile = "system"; } withBuilders);
+  emptyBuilder = forced (selectBuilders { } (deploy // {
+    nodes = deploy.nodes // { empty = { hostname = "empty.example"; groups = "builders"; }; };
+  }));
 in
 assert names web == [ "web" ];
 assert
@@ -65,5 +97,17 @@ assert
     "web"
   ];
 assert web.sshUser == "deployer";
+assert names builders == [ "builder" "web" ];
+assert names targeted == [ "builder" "web" ];
+assert names profiled == [ "builder" "web" ];
+assert builders.nodes.web == deploy.nodes.web;
+assert builders.nodes.builder.hostname == "builder.example";
+assert builders.nodes.builder.sshUser == "builder";
+assert builders.nodes.builder.profiles.system.system == "aarch64-linux";
+assert builders.nodes.builder.profiles.system.path == "";
+assert !(builders.nodes.builder ? user);
+assert !(builders.nodes.builder.profiles.system ? autoRollback);
+assert !(builders.nodes.builder.profiles.system ? drvPath);
+assert emptyBuilder.nodes.empty.profiles == { };
 
 pkgs.runCommand "filter-groups-test" { } "touch $out"

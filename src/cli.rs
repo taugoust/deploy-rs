@@ -85,9 +85,14 @@ pub struct Opts {
     /// Build each system once. Profiles for this machine's system build here,
     /// and so do other systems whose node sets `remoteBuild = false`. Each
     /// other system builds on the least loaded target host of that system that
-    /// answers. The results are then copied to the other hosts.
+    /// answers. With --builder-group, all known systems build on answering
+    /// builders in that group instead, never here. Results are copied to targets.
     #[arg(long, conflicts_with = "remote_build")]
     build_per_system: bool,
+    /// Choose builders from this group, excluding remoteBuild = false nodes.
+    /// Builders need not be deployed. A system with no answering builder fails.
+    #[arg(long, requires = "build_per_system", value_name = "GROUP")]
+    builder_group: Option<String>,
     /// Fail a node whose copy takes longer than this many seconds
     #[arg(long)]
     copy_timeout: Option<u64>,
@@ -247,16 +252,41 @@ fn test_nix_string() {
     assert_eq!(nix_string(r#"a"b\c${d}"#), r#""a\"b\\c\${d}""#);
 }
 
+/// Evaluation selection with builder-only profiles reduced to connection data.
+fn builder_selection(flake: &DeployFlake<'_>, groups: Option<&[String]>, group: &str) -> String {
+    let optional = |value: Option<&str>| value.map(nix_string).unwrap_or_else(|| "null".into());
+    let groups = groups
+        .map(|groups| {
+            format!(
+                "[ {} ]",
+                groups
+                    .iter()
+                    .map(|g| nix_string(g))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        })
+        .unwrap_or_else(|| "null".into());
+    format!(
+        "deploy: ({}) (({}) {{ filterGroups = ({}); groups = {}; builderGroup = {}; node = {}; profile = {}; }} deploy)",
+        include_str!("../nix/transform-deploy.nix"),
+        include_str!("../nix/select-builders.nix"),
+        include_str!("../nix/filter-groups.nix"),
+        groups, nix_string(group), optional(flake.node.as_deref()), optional(flake.profile.as_deref())
+    )
+}
+
 /// Evaluates the Nix in the given `repo` and return the processed Data from it
 async fn get_deployment_data(
     supports_flakes: bool,
     flakes: &[deploy::DeployFlake<'_>],
     extra_build_args: &[String],
     groups: Option<&[String]>,
+    builder_group: Option<&str>,
 ) -> Result<Vec<deploy::data::Data>, GetDeploymentDataError> {
     // With --groups, nodes that can't match are dropped before evaluation;
     // see `nix/filter-groups.nix`. The binary still filters each profile.
-    let patch_deploy = match groups {
+    let patch_deploy = match groups.filter(|_| builder_group.is_none()) {
         Some(groups) => format!(
             "deploy: ({}) (({}) [ {} ] deploy)",
             include_str!("../nix/transform-deploy.nix"),
@@ -294,6 +324,9 @@ async fn get_deployment_data(
             .arg(format!("{}#deploy", flake.repo))
             // We use --apply instead of --expr so that we don't have to deal with builtins.getFlake
             .arg("--apply");
+        if let Some(builder_group) = builder_group {
+            eval_command.arg(builder_selection(flake, groups, builder_group))
+        } else {
         match (&flake.node, &flake.profile) {
             (Some(node), Some(profile)) => {
                 // Ignore all nodes and all profiles but the one we're evaluating
@@ -335,6 +368,7 @@ async fn get_deployment_data(
             }
             (None, Some(_)) => return Err(GetDeploymentDataError::ProfileNoNode),
         }
+        }
     } else {
         eval_command
             .arg("--strict")
@@ -344,7 +378,7 @@ async fn get_deployment_data(
             .arg("-E")
             .arg(format!(
                 "({1}) (let r = import {0}/.; in if builtins.isFunction r then (r {{}}).deploy else r.deploy)",
-                flake.repo, patch_deploy
+                flake.repo, builder_group.map(|group| builder_selection(flake, groups, group)).as_deref().unwrap_or(patch_deploy)
             ))
     };
 
@@ -798,6 +832,13 @@ fn separator(_state: &ProgressState, w: &mut dyn std::fmt::Write) {
     let _ = write!(w, "│");
 }
 
+fn profile_matches_groups(
+    settings: &deploy::data::GenericSettings,
+    groups: Option<&[String]>,
+) -> bool {
+    groups.is_none_or(|groups| settings.groups.iter().any(|g| groups.contains(g)))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_deploy(
     deploy_flakes: Vec<deploy::DeployFlake<'_>>,
@@ -920,6 +961,11 @@ async fn run_deploy(
         .flatten()
         .collect();
 
+    let builders = cmd_overrides
+        .builder_group
+        .as_deref()
+        .map(|group| deploy::build_plan::builder_candidates(&data, cmd_overrides, group));
+
     let mut parts: Vec<(
         &deploy::DeployFlake<'_>,
         deploy::DeployData,
@@ -938,15 +984,11 @@ async fn run_deploy(
             log_dir.clone(),
         );
 
-        if let Some(ref groups) = cmd_overrides.groups {
-            if !deploy_data
-                .merged_settings
-                .groups
-                .iter()
-                .any(|g| groups.contains(g))
-            {
-                continue;
-            }
+        if !profile_matches_groups(
+            &deploy_data.merged_settings,
+            cmd_overrides.groups.as_deref(),
+        ) {
+            continue;
         }
 
         let mut deploy_defs = deploy_data.defs()?;
@@ -1031,7 +1073,8 @@ async fn run_deploy(
     // Nodes that didn't answer, failed before anything is built for them
     let mut unreachable: Vec<String> = Vec::new();
     if cmd_overrides.build_per_system {
-        unreachable = deploy::build_plan::assign_build_hosts(&mut push_data).await?;
+        unreachable =
+            deploy::build_plan::assign_build_hosts(&mut push_data, builders.as_deref()).await?;
         for node in &unreachable {
             let error = RunDeployError::Unreachable(node.clone());
             output.skipped_failure(node, error.to_string());
@@ -1498,6 +1541,7 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         dry_activate: opts.dry_activate,
         remote_build: opts.remote_build,
         build_per_system: opts.build_per_system,
+        builder_group: opts.builder_group,
         sudo: opts.sudo,
         interactive_sudo: opts.interactive_sudo,
     };
@@ -1533,6 +1577,7 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         &deploy_flakes,
         &opts.extra_build_args,
         cmd_overrides.groups.as_deref(),
+        cmd_overrides.builder_group.as_deref(),
     )
     .await?;
     run_deploy(
@@ -1566,6 +1611,50 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
 #[cfg(test)]
 mod output_tests {
     use super::DeploymentOutput;
+    use clap::Parser;
+
+    #[test]
+    fn builder_only_profiles_are_not_selected_for_deployment() {
+        let profiles: Vec<(&str, crate::data::GenericSettings)> = vec![
+            (
+                "target",
+                serde_json::from_value(serde_json::json!({"groups": "deploy"})).unwrap(),
+            ),
+            (
+                "builder",
+                serde_json::from_value(serde_json::json!({"groups": "builders"})).unwrap(),
+            ),
+        ];
+        let groups = ["deploy".into()];
+        let selected: Vec<_> = profiles
+            .iter()
+            .filter(|(_, settings)| super::profile_matches_groups(settings, Some(&groups)))
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(selected, ["target"]);
+        assert!(profiles
+            .iter()
+            .all(|(_, settings)| super::profile_matches_groups(settings, None)));
+    }
+
+    #[test]
+    fn builder_group_requires_build_per_system() {
+        assert!(super::Opts::try_parse_from(["deploy", "--builder-group", "builders"]).is_err());
+        let opts = super::Opts::try_parse_from([
+            "deploy",
+            "--build-per-system",
+            "--builder-group",
+            "builders",
+        ])
+        .unwrap();
+        assert_eq!(opts.builder_group.as_deref(), Some("builders"));
+        assert!(
+            super::Opts::try_parse_from(["deploy", "--build-per-system"])
+                .unwrap()
+                .builder_group
+                .is_none()
+        );
+    }
 
     #[test]
     fn host_error_status_is_one_line() {
