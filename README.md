@@ -40,14 +40,23 @@ You can also filter which profiles are deployed by group using `deploy --groups 
 
 With `--build-per-system`, profiles for this machine's system and nodes with
 `remoteBuild = false` build through this machine's Nix. Each other system builds
-on its least loaded answering target, and results are copied to the other targets.
-Add `--builder-group <GROUP>` to instead build every known system on the least
-loaded answering member of that group with a profile of that system, excluding
+on the answering target already holding the most of its expected outputs, with
+ties broken by load per core (first on equal load). Unknown output paths do not
+count. Results are copied to the other targets.
+Add `--builder-group <GROUP>` to instead choose each system's builder by the same
+rule from answering members of that group with a profile of that system, excluding
 members with `remoteBuild = false`. Builders need not be selected for deployment;
 builder-only profiles are evaluated only for connection settings and system.
 Nothing with a known system builds locally in this mode. If no builder answers
 for a system, its nodes fail; `--keep-going` continues with the other nodes.
 Hand-written store paths without a known system retain their settings.
+
+Each builder builds all its selected profiles in one `nix build --keep-going`
+batch, copying the derivation closure once. Local profiles also build in one
+batch. Nix schedules dependencies, including dependencies between a node's
+profiles. After a partial failure, successful outputs are still pushed; only
+nodes with a failed profile are excluded from activation with `--keep-going`.
+Without `--keep-going`, any failed node still aborts deployment as usual.
 
 If you require a signing key to push closures to your server, specify the path to it in the `LOCAL_KEY` environment variable.
 

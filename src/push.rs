@@ -163,15 +163,12 @@ impl BuildHost {
     }
 }
 
-pub async fn build_profile_locally(
+async fn build_profiles_locally(
     data: &PushProfileData,
-    derivation_name: &str,
-) -> Result<String, PushProfileError> {
+    derivations: &[String],
+) -> Result<(), PushProfileError> {
     if data.verbose {
-        info!(
-            "Building profile `{}` for node `{}`",
-            data.deploy_data.profile_name, data.deploy_data.node_name
-        );
+        info!("Building {} profiles locally", derivations.len());
     }
 
     let mut build_command = if data.supports_flakes {
@@ -181,32 +178,14 @@ pub async fn build_profile_locally(
     };
 
     if data.supports_flakes {
-        // `--print-out-paths` makes `nix build` write the realised output
-        // to stdout. `nix-build` writes the path to stdout by default so
-        // the flag only applies to the flake branch.
         build_command
             .arg("build")
-            .arg(derivation_name)
-            .arg("--print-out-paths")
+            .args(derivations)
+            .arg("--no-link")
     } else {
-        build_command.arg(derivation_name)
+        build_command.args(derivations).arg("--no-out-link")
     };
-
-    match (data.keep_result, data.supports_flakes) {
-        (true, _) => {
-            let result_path = data
-                .result_path
-                .clone()
-                .unwrap_or("./.deploy-gc".to_string());
-
-            build_command.arg("--out-link").arg(format!(
-                "{}/{}/{}",
-                result_path, data.deploy_data.node_name, data.deploy_data.profile_name
-            ))
-        }
-        (false, false) => build_command.arg("--no-out-link"),
-        (false, true) => build_command.arg("--no-link"),
-    };
+    build_command.arg("--keep-going");
 
     if !data.verbose {
         build_command.arg("--quiet");
@@ -215,65 +194,54 @@ pub async fn build_profile_locally(
 
     debug!("build command: {:?}", build_command);
 
-    // Capture stdout for the realised path. With a progress bar, route stderr
-    // through the spinner; otherwise keep Nix warnings and errors inherited.
-    let build_output = if let Some(pb) = &data.deploy_data.progressbar {
-        // `internal-json` gives us structured progress to render in the spinner
-        // instead of nix's own (terminal-drawing) progress bar.
-        build_command.arg("--log-format").arg("internal-json");
-        let mut child = build_command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+    run_build_command(data, build_command).await
+}
+
+async fn run_build_command(
+    data: &PushProfileData,
+    mut command: Command,
+) -> Result<(), PushProfileError> {
+    command.stdout(Stdio::null());
+    let status = if let Some(pb) = &data.deploy_data.progressbar {
+        command
+            .args(["--log-format", "internal-json"])
+            .stderr(Stdio::piped());
+        let mut child = command
             .spawn()
             .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
-
-        // The realised store path arrives on stdout as a plain line, while
-        // only stderr carries the `@nix ...` progress events, so read stdout
-        // ourselves while the spinner consumes stderr.
-        let mut stdout = child.stdout.take().expect("stdout was piped");
-        let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf)
-                .await
-                .map(|_| buf)
-        });
-
         update_pb_with_child_output(pb, &mut child).await;
-
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
-        let stdout = stdout_task
-            .await
-            .map_err(|e| {
-                PushProfileError::Build(command::CommandError::RunError(std::io::Error::other(e)))
-            })?
-            .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
-
-        std::process::Output {
-            status,
-            stdout,
-            stderr: Vec::new(),
-        }
+        child.wait().await
     } else {
-        let child = build_command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
-        child
-            .wait_with_output()
+        command.stderr(Stdio::inherit()).status().await
+    }
+    .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(PushProfileError::BuildExit(status.code()))
+    }
+}
+
+async fn finish_local_profile(
+    data: &PushProfileData,
+    closure: &str,
+) -> Result<(), PushProfileError> {
+    if data.keep_result {
+        let root = format!(
+            "{}/{}/{}",
+            data.result_path.as_deref().unwrap_or("./.deploy-gc"),
+            data.deploy_data.node_name,
+            data.deploy_data.profile_name
+        );
+        let mut command = Command::new("nix-store");
+        command
+            .args(["--realise", "--add-root", &root, "--indirect", closure])
+            .stdout(Stdio::null());
+        command::Command::new(command)
+            .status()
             .await
-            .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?
-    };
-
-    match build_output.status.code() {
-        Some(0) => (),
-        a => return Err(PushProfileError::BuildExit(a)),
-    };
-
-    let closure = parse_build_out_path(&build_output.stdout)?;
+            .map_err(PushProfileError::Build)?;
+    }
 
     if !Path::new(format!("{}/deploy-rs-activate", closure).as_str()).exists() {
         return Err(PushProfileError::DeployRsActivateDoesntExist);
@@ -295,13 +263,13 @@ pub async fn build_profile_locally(
             .arg("-r")
             .arg("-k")
             .arg(local_key)
-            .arg(&closure);
+            .arg(closure);
         command::Command::new(sign_command)
             .status()
             .await
             .map_err(PushProfileError::Sign)?;
     }
-    Ok(closure)
+    Ok(())
 }
 
 // Nix `internal-json` activity types (see nix's `logging.hh`).
@@ -519,18 +487,19 @@ async fn update_pb_with_child_output(pb: &ProgressBar, child: &mut Child) {
     }
 }
 
-pub async fn build_profile_remotely(
+async fn build_profiles_remotely(
     data: &PushProfileData,
-    derivation_name: &str,
-) -> Result<String, PushProfileError> {
+    derivations: &[String],
+) -> Result<(), PushProfileError> {
     let build_host = data
         .build_host
         .clone()
         .unwrap_or_else(|| BuildHost::of_node(data));
     if data.verbose {
         info!(
-            "Building profile `{}` for node `{}` on `{}`",
-            data.deploy_data.profile_name, data.deploy_data.node_name, build_host.hostname
+            "Building {} profiles on `{}`",
+            derivations.len(),
+            build_host.hostname
         );
     }
     let store_address = build_host.store();
@@ -546,7 +515,7 @@ pub async fn build_profile_remotely(
             .arg("--to")
             .arg(&store_address)
             .arg("--derivation")
-            .arg(derivation_name)
+            .args(derivations.iter().map(|drv| drv.split('^').next().unwrap()))
             .env("NIX_SSHOPTS", ssh_opts_str.clone());
 
         if let Some(pb) = &data.deploy_data.progressbar {
@@ -580,88 +549,28 @@ pub async fn build_profile_remotely(
         a => return Err(PushProfileError::CopyExit(a)),
     };
 
-    let build_output = {
-        let mut build_command = Command::new("nix");
-        build_command
-            .arg("build")
-            .arg(derivation_name)
-            .arg("--eval-store")
-            .arg("auto")
-            .arg("--store")
-            .arg(&store_address)
-            .arg("--print-out-paths");
-        if !data.verbose {
-            build_command.arg("--quiet");
-        }
-        build_command
-            .args(data.extra_build_args.clone())
-            .env("NIX_SSHOPTS", ssh_opts_str.clone());
+    let mut build_command = Command::new("nix");
+    build_command
+        .arg("build")
+        .args(derivations)
+        .arg("--keep-going")
+        .arg("--no-link")
+        .arg("--eval-store")
+        .arg("auto")
+        .arg("--store")
+        .arg(&store_address);
+    if !data.verbose {
+        build_command.arg("--quiet");
+    }
+    build_command
+        .args(data.extra_build_args.clone())
+        .env("NIX_SSHOPTS", ssh_opts_str.clone());
 
-        if let Some(pb) = &data.deploy_data.progressbar {
-            // Concurrent deploy: route nix's output through the spinner.
-            build_command.arg("--log-format").arg("internal-json");
-            debug!("build command: {:?}", build_command);
-            let mut child = build_command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("failed to spawn nix build command");
-
-            // The realised store path arrives on stdout as a plain line,
-            // while only stderr carries the `@nix ...` progress events, so
-            // read stdout ourselves while the spinner consumes stderr.
-            let mut stdout = child.stdout.take().expect("stdout was piped");
-            let stdout_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf)
-                    .await
-                    .map(|_| buf)
-            });
-
-            update_pb_with_child_output(pb, &mut child).await;
-
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
-            let stdout = stdout_task
-                .await
-                .map_err(|e| {
-                    PushProfileError::Build(command::CommandError::RunError(std::io::Error::other(
-                        e,
-                    )))
-                })?
-                .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
-
-            std::process::Output {
-                status,
-                stdout,
-                stderr: Vec::new(),
-            }
-        } else {
-            // No progress bar: let nix write its native output to the terminal.
-            debug!("build command: {:?}", build_command);
-            let child = build_command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?;
-            child
-                .wait_with_output()
-                .await
-                .map_err(|e| PushProfileError::Build(command::CommandError::RunError(e)))?
-        }
-    };
-
-    match build_output.status.code() {
-        Some(0) => (),
-        a => return Err(PushProfileError::BuildExit(a)),
-    };
-
-    parse_build_out_path(&build_output.stdout)
+    debug!("build command: {:?}", build_command);
+    run_build_command(data, build_command).await
 }
 
-pub async fn build_profile(data: &PushProfileData) -> Result<String, PushProfileError> {
+async fn profile_deriver(data: &PushProfileData) -> Result<String, PushProfileError> {
     let profile_settings = &data.deploy_data.profile.profile_settings;
 
     let builds_remotely = data.build_host.is_some()
@@ -753,15 +662,76 @@ pub async fn build_profile(data: &PushProfileData) -> Result<String, PushProfile
         deriver_for_build(deriver, supports_caret).await?
     };
 
-    if builds_remotely {
-        if !data.supports_flakes {
-            warn!("remote builds using non-flake nix are experimental");
-        }
+    Ok(deriver)
+}
 
-        build_profile_remotely(data, &deriver).await
-    } else {
-        build_profile_locally(data, &deriver).await
+/// Build a host's profiles together. Query each output afterwards rather than
+/// trusting the batch exit code: Nix can finish independent profiles even when
+/// another profile fails. This also resolves floating outputs after realisation.
+pub async fn build_profiles(profiles: &[PushProfileData]) -> Vec<Result<String, PushProfileError>> {
+    let mut derivers = Vec::new();
+    for profile in profiles {
+        derivers.push(profile_deriver(profile).await);
     }
+    let installables: Vec<_> = derivers
+        .iter()
+        .filter_map(|drv| drv.as_ref().ok().cloned())
+        .collect();
+    let data = &profiles[0];
+    let remote = data.build_host.clone().or_else(|| {
+        data.deploy_data
+            .merged_settings
+            .remote_build
+            .unwrap_or(false)
+            .then(|| BuildHost::of_node(data))
+    });
+    if !installables.is_empty() {
+        let batch = if remote.is_some() {
+            if !data.supports_flakes {
+                warn!("remote builds using non-flake nix are experimental");
+            }
+            build_profiles_remotely(data, &installables).await
+        } else {
+            build_profiles_locally(data, &installables).await
+        };
+        // Nix's stderr already reports build failures. Keep checking individual
+        // outputs even if the build or the initial derivation copy failed.
+        if let Err(error) = batch {
+            warn!("{}", error);
+        }
+    }
+    let mut results = Vec::new();
+    for (profile, deriver) in profiles.iter().zip(derivers) {
+        let result = async {
+            let deriver = deriver?;
+            let mut query = Command::new("nix");
+            query.args(["--extra-experimental-features", "nix-command", "path-info"]);
+            if let Some(host) = &remote {
+                query
+                    .args(["--eval-store", "auto", "--store", &host.store()])
+                    .env("NIX_SSHOPTS", host.ssh_opts.join(" "));
+            }
+            // Legacy nix-build installables lack ^out; query their known path.
+            query.arg(if !profile.supports_flakes && remote.is_none() {
+                &profile.deploy_data.profile.profile_settings.path
+            } else {
+                &deriver
+            });
+            query.stderr(Stdio::null());
+            let output = command::Command::new(query)
+                .run()
+                .await
+                .map_err(PushProfileError::PathInfo)?;
+            let closure = parse_build_out_path(&output.stdout)?;
+            if remote.is_none() {
+                finish_local_profile(profile, &closure).await?;
+            }
+            Ok(closure)
+        }
+        .await;
+        results.push(result);
+    }
+    results
 }
 
 /// Picks the `nix build` argument shape for a given deriver, accounting for the
@@ -797,11 +767,8 @@ async fn deriver_for_build(
     }
 }
 
-/// Extracts the realised `/nix/store/...` path from `nix build`'s stdout.
-///
-/// Both `nix build --print-out-paths` and `nix-build` write one path per
-/// line. A deploy-rs build asks for exactly one output, so anything other
-/// than a single non-empty line is rejected rather than silently truncated.
+/// Extracts one profile's realised path from `nix path-info` stdout.
+/// A profile has exactly one output, even when its build was part of a batch.
 fn parse_build_out_path(stdout: &[u8]) -> Result<String, PushProfileError> {
     let text = std::str::from_utf8(stdout).map_err(PushProfileError::BuildStdoutUtf8)?;
     let trimmed = text.trim();
