@@ -84,13 +84,15 @@ pub struct Opts {
     remote_build: bool,
     /// Build each system once. Profiles for this machine's system build here,
     /// and so do other systems whose node sets `remoteBuild = false`. Each
-    /// other system builds on the least loaded target host of that system that
-    /// answers. With --builder-group, all known systems build on answering
+    /// other system builds on the answering target holding the most expected
+    /// outputs, breaking ties by load per core (first on equal load). With
+    /// --builder-group, all known systems use the same rule among answering
     /// builders in that group instead, never here. Results are copied to targets.
     #[arg(long, conflicts_with = "remote_build")]
     build_per_system: bool,
     /// Choose builders from this group, excluding remoteBuild = false nodes.
-    /// Builders need not be deployed. A system with no answering builder fails.
+    /// Prefer cached outputs, then lowest load. Builders need not be deployed.
+    /// A system with no answering builder fails.
     #[arg(long, requires = "build_per_system", value_name = "GROUP")]
     builder_group: Option<String>,
     /// Fail a node whose copy takes longer than this many seconds
@@ -814,10 +816,25 @@ type ToDeploy<'a> = Vec<(
 // (node_name, profile_name, closure) for a profile that finished building.
 type BuiltProfile = (String, String, String);
 // Per-host build results from the async remote-build pipeline: one Vec of
-// BuiltProfile per host (built in order), or an error if that host's build failed.
+// BuiltProfile per host, with failures attributed to individual nodes.
 type RemoteBuildResults = Vec<Vec<Result<BuiltProfile, RunDeployError>>>;
 // Per-profile build+push results from the async local-build pipeline.
 type LocalBuildResults = Vec<Result<BuiltProfile, RunDeployError>>;
+
+fn profile_build_results(
+    profiles: impl IntoIterator<Item = (String, String)>,
+    builds: Vec<Result<String, deploy::push::PushProfileError>>,
+) -> Vec<Result<BuiltProfile, RunDeployError>> {
+    profiles
+        .into_iter()
+        .zip(builds)
+        .map(|((node, profile), result)| {
+            result
+                .map(|closure| (node.clone(), profile.clone(), closure))
+                .map_err(|error| RunDeployError::BuildProfile(profile, node, error))
+        })
+        .collect()
+}
 
 fn should_use_progress(
     verbose: bool,
@@ -1094,20 +1111,18 @@ async fn run_deploy(
                 .unwrap_or_default()
     });
 
-    // Group by the host that builds, so one host builds its profiles one after
-    // another. This keeps each node's profiles_order since the fold is
-    // synchronous.
-    let remote_build_map: HashMap<String, Vec<_>> =
-        remote_builds
-            .into_iter()
-            .fold(HashMap::new(), |mut accum, elem| {
-                let key = match &elem.build_host {
-                    Some(host) => host.store(),
-                    None => elem.deploy_data.node_name.clone(),
-                };
-                accum.entry(key).or_default().push(elem);
-                accum
-            });
+    // One batch per builder. Nix schedules shared dependencies and preserves
+    // dependency ordering between a node's profiles.
+    let remote_build_map: HashMap<deploy::push::BuildHost, Vec<_>> = remote_builds
+        .into_iter()
+        .fold(HashMap::new(), |mut accum, elem| {
+            let key = elem
+                .build_host
+                .clone()
+                .unwrap_or_else(|| deploy::push::BuildHost::of_node(&elem));
+            accum.entry(key).or_default().push(elem);
+            accum
+        });
 
     // Show multi-host progress only in detailed mode on a terminal. Quiet mode
     // leaves Nix copy output native so its transfer progress remains visible.
@@ -1159,29 +1174,38 @@ async fn run_deploy(
 
                 set.spawn(async move {
                     let mut results = Vec::new();
-                    let mut failed_nodes: Vec<String> = Vec::new();
                     let mut pushes = JoinSet::new();
-
-                    // build profile in order, one after the other
-                    for mut profile in profiles {
-                        let nodename = profile.deploy_data.node_name.clone();
-                        let profilename = profile.deploy_data.profile_name.clone();
-                        // A node's later profiles depend on its earlier ones.
-                        if failed_nodes.contains(&nodename) {
-                            continue;
-                        }
-                        if let Some(pb) = &pb {
-                            pb.set_prefix(format!(
-                                "Building profile '{}' on host '{}'",
-                                profilename, nodename
-                            ));
-                            pb.set_message("...");
+                    let mut profiles = profiles;
+                    if let Some(pb) = &pb {
+                        let host = profiles[0]
+                            .build_host
+                            .clone()
+                            .unwrap_or_else(|| deploy::push::BuildHost::of_node(&profiles[0]));
+                        pb.set_prefix(format!(
+                            "Building {} profiles on host '{}'",
+                            profiles.len(),
+                            host.hostname
+                        ));
+                        pb.set_message("...");
+                        for profile in &mut profiles {
                             profile.deploy_data.progressbar = Some(pb.clone());
                         }
-
-                        match deploy::push::build_profile(&profile).await {
-                            // Copies to other nodes run while the next profile builds.
-                            Ok(closure) => {
+                    }
+                    let builds = profile_build_results(
+                        profiles.iter().map(|p| {
+                            (
+                                p.deploy_data.node_name.clone(),
+                                p.deploy_data.profile_name.clone(),
+                            )
+                        }),
+                        deploy::push::build_profiles(&profiles).await,
+                    );
+                    for (profile, build) in profiles.into_iter().zip(builds) {
+                        let nodename = profile.deploy_data.node_name.clone();
+                        let profilename = profile.deploy_data.profile_name.clone();
+                        match build {
+                            // Successful profiles are pushed even if another build failed.
+                            Ok((_, _, closure)) => {
                                 pushes.spawn(async move {
                                     deploy::push::push_profile(&profile, &closure)
                                         .await
@@ -1191,14 +1215,7 @@ async fn run_deploy(
                                         })
                                 });
                             }
-                            Err(e) => {
-                                failed_nodes.push(nodename.clone());
-                                results.push(Err(RunDeployError::BuildProfile(
-                                    profilename,
-                                    nodename,
-                                    e,
-                                )));
-                            }
+                            Err(e) => results.push(Err(e)),
                         }
                     }
                     results.extend(pushes.join_all().await);
@@ -1226,40 +1243,45 @@ async fn run_deploy(
         async move {
             let mut set = JoinSet::new();
 
-            for mut data in local_builds.into_iter() {
+            // Keep local work in one sequential stream: one Nix invocation,
+            // not competing per-profile invocations.
+            let mut local_builds = local_builds;
+            let pb = if use_progress && !local_builds.is_empty() {
+                let pb = mp.add(new_spinner());
+                pb.enable_steady_tick(Duration::from_millis(80));
+                pb.set_prefix(format!("Building {} profiles locally", local_builds.len()));
+                pb.set_message("...");
+                for data in &mut local_builds {
+                    data.deploy_data.progressbar = Some(pb.clone());
+                }
+                Some(pb)
+            } else {
+                None
+            };
+            let builds = if local_builds.is_empty() {
+                Vec::new()
+            } else {
+                deploy::push::build_profiles(&local_builds).await
+            };
+            let builds = profile_build_results(
+                local_builds.iter().map(|p| {
+                    (
+                        p.deploy_data.node_name.clone(),
+                        p.deploy_data.profile_name.clone(),
+                    )
+                }),
+                builds,
+            );
+            let mut results = Vec::new();
+            if let Some(pb) = &pb {
+                pb.set_prefix("Pushing local profiles");
+            }
+            for (data, build_result) in local_builds.into_iter().zip(builds) {
                 let node_name = data.deploy_data.node_name.to_string();
                 let profile_name = data.deploy_data.profile_name.to_string();
-
-                // Only render a spinner when we have to coordinate with the
-                // concurrent remote builds; otherwise let nix output natively.
-                let pb = if use_progress {
-                    let pb = mp.add(new_spinner());
-                    pb.enable_steady_tick(Duration::from_millis(80));
-                    pb.set_prefix(format!(
-                        "Building profile '{}' for host '{}'",
-                        profile_name, node_name
-                    ));
-                    pb.set_message("...");
-                    data.deploy_data.progressbar = Some(pb.clone());
-                    Some(pb)
-                } else {
-                    None
-                };
-
-                let build_result = deploy::push::build_profile(&data).await.map_err(|e| {
-                    RunDeployError::BuildProfile(profile_name.clone(), node_name.clone(), e)
-                });
-
                 match build_result {
-                    Ok(closure) => {
+                    Ok((_, _, closure)) => {
                         set.spawn(async move {
-                            let data = data.clone();
-                            if let Some(pb) = &pb {
-                                pb.set_prefix(format!(
-                                    "Pushing profile '{}' to host '{}'",
-                                    profile_name, node_name
-                                ));
-                            }
                             let res =
                                 deploy::push::push_profile(&data, &closure)
                                     .await
@@ -1270,34 +1292,26 @@ async fn run_deploy(
                                             e,
                                         )
                                     });
-                            if let Some(pb) = &pb {
-                                match &res {
-                                    Ok(()) => {
-                                        pb.set_style(finish_style());
-                                        pb.finish_with_message("Done!");
-                                    }
-                                    Err(e) => {
-                                        pb.set_style(finish_style_error());
-                                        pb.finish_with_message(format!("Error: {}", e));
-                                    }
-                                }
-                            }
                             res.map(|()| (node_name, profile_name, closure))
                         });
                     }
-                    Err(e) => {
-                        if let Some(pb) = &pb {
-                            pb.set_style(finish_style_error());
-                            pb.finish_with_message(format!("Error: {}", e));
-                        }
-                        // "spawn" a future that just returns the error when building locally fails
-                        // this will ensure that the deployment is actually aborted in the error
-                        // handling code below
-                        set.spawn(async move { Err(e) });
+                    Err(e) => results.push(Err(e)),
+                }
+            }
+            results.extend(set.join_all().await);
+            if let Some(pb) = &pb {
+                match results.iter().find_map(|r| r.as_ref().err()) {
+                    None => {
+                        pb.set_style(finish_style());
+                        pb.finish_with_message("Done!");
+                    }
+                    Some(e) => {
+                        pb.set_style(finish_style_error());
+                        pb.finish_with_message(format!("Error: {}", e));
                     }
                 }
             }
-            set.join_all().await
+            results
         }
     );
 
@@ -1612,6 +1626,63 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
 mod output_tests {
     use super::DeploymentOutput;
     use clap::Parser;
+
+    #[test]
+    fn partial_batch_failure_is_attributed_only_to_its_node() {
+        let profiles = [
+            ("bad".into(), "first".into()),
+            ("good".into(), "system".into()),
+            ("bad".into(), "later".into()),
+            ("also-good".into(), "system".into()),
+        ];
+        let results = super::profile_build_results(
+            profiles,
+            vec![
+                Err(crate::push::PushProfileError::BuildExit(Some(1))),
+                Ok("/nix/store/shared".into()),
+                Ok("/nix/store/later".into()),
+                Ok("/nix/store/shared".into()),
+            ],
+        );
+        let failed: Vec<_> = results
+            .iter()
+            .filter_map(|r| r.as_ref().err().and_then(|e| e.node_name()))
+            .collect();
+        assert_eq!(failed, ["bad"]);
+        let succeeded: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+        assert_eq!(
+            succeeded,
+            [
+                ("good".into(), "system".into(), "/nix/store/shared".into()),
+                ("bad".into(), "later".into(), "/nix/store/later".into()),
+                (
+                    "also-good".into(),
+                    "system".into(),
+                    "/nix/store/shared".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn batch_failures_keep_their_own_node_and_profile() {
+        let results = super::profile_build_results(
+            [("a".into(), "system".into()), ("b".into(), "home".into())],
+            vec![
+                Err(crate::push::PushProfileError::BuildExit(Some(1))),
+                Err(crate::push::PushProfileError::BuildExit(Some(1))),
+            ],
+        );
+        for (result, (node, profile)) in results.into_iter().zip([("a", "system"), ("b", "home")]) {
+            match result {
+                Err(super::RunDeployError::BuildProfile(p, n, _)) => {
+                    assert_eq!(n, node);
+                    assert_eq!(p, profile);
+                }
+                _ => panic!("expected a per-profile build failure"),
+            }
+        }
+    }
 
     #[test]
     fn builder_only_profiles_are_not_selected_for_deployment() {
